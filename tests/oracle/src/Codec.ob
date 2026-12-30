@@ -1,0 +1,396 @@
+MODULE Codec;
+(* A second MessagePack codec. It shares no code with the library. It was written from knowledge of the format, without the text of the
+   specification (github.com/msgpack/msgpack, spec.md) at hand. It works on whole messages in memory and
+   keeps a message as a tree of nodes. *)
+
+CONST
+  Null* = 1; Boolean* = 2; Integer* = 3; Real* = 4; Text* = 5; Bytes* = 6; Time* = 7; Extension* = 8; Array* = 9; Map* = 10;
+  (* Statuses of MsgPack *)
+  Ok* = 0; Done* = 20; Truncated* = 22; Corrupt* = 23; InvalidText* = 6; Trailing* = 29; Duplicate* = 5;
+  TooDeep* = 25; TooMany* = 26; TooLarge* = 8;
+  Size* = 1500000;
+  MaxDepth* = 64; MaxItems* = 100000H; MaxSize* = 1000000H;       (* the limits that the tests give to the library *)
+  Nodes = 400000; Store = 4000000; Slots = 262144;
+
+TYPE
+  Buffer* = RECORD n*: INTEGER; at*: ARRAY Size OF BYTE END;
+  Node* = RECORD
+    kind*: INTEGER;
+    int*: INTEGER;            (* an integer, a Boolean, a real's bits, seconds, or the type of an extension *)
+    big*: BOOLEAN;            (* int is a number of 2^63 or more, as an unsigned word *)
+    nanos*: INTEGER;
+    start*, size*: INTEGER;   (* contents in store *)
+    count*, first*, next*: INTEGER    (* items of an array, or keys and values of a map in turn *)
+  END;
+
+VAR
+  node*: ARRAY Nodes OF Node; nodes*: INTEGER;
+  store*: ARRAY Store OF BYTE; stored*: INTEGER;
+  slot, owner: ARRAY Slots OF INTEGER; maps: INTEGER;    (* keys that were seen, with the number of their map *)
+
+(* Forget all nodes. *)
+PROCEDURE Clear*;
+BEGIN nodes := 0; stored := 0
+END Clear;
+
+PROCEDURE New*(kind: INTEGER): INTEGER;
+VAR blank: Node;
+BEGIN node[nodes] := blank; node[nodes].kind := kind; node[nodes].start := stored; node[nodes].first := -1; node[nodes].next := -1; INC(nodes)
+RETURN nodes - 1
+END New;
+
+(* Give a node its number, and a time its nanoseconds. *)
+PROCEDURE Set*(v, int, nanos: INTEGER; big: BOOLEAN);
+BEGIN node[v].int := int; node[v].nanos := nanos; node[v].big := big
+END Set;
+
+(* Add a byte to the contents of the newest node that has contents. *)
+PROCEDURE Keep*(v, byte: INTEGER);
+BEGIN store[stored] := byte; INC(stored); INC(node[v].size)
+END Keep;
+
+(* Put item behind last, the newest item of list, or first if last < 0. *)
+PROCEDURE Append*(list, item: INTEGER; VAR last: INTEGER);
+BEGIN IF last < 0 THEN node[list].first := item ELSE node[last].next := item END; last := item; INC(node[list].count)
+END Append;
+
+(* ---- numbers ---- *)
+
+(* The bits of a binary32 as those of a binary64. *)
+PROCEDURE Widen(bits: INTEGER): INTEGER;
+VAR sign, exponent, fraction, wide: INTEGER;
+BEGIN
+  sign := bits DIV 80000000H; exponent := bits DIV 800000H MOD 256; fraction := bits MOD 800000H;
+  IF exponent = 255 THEN exponent := 2047
+  ELSIF exponent > 0 THEN INC(exponent, 896)
+  ELSIF fraction > 0 THEN
+    exponent := 897; WHILE fraction < 800000H DO fraction := fraction * 2; DEC(exponent) END; DEC(fraction, 800000H)
+  END;
+  wide := LSL(exponent, 52) + LSL(fraction, 29); IF sign = 1 THEN wide := ORD(BITS(wide) + {63}) END
+RETURN wide
+END Widen;
+
+(* The binary32 with exactly the same value or NaN, or FALSE. *)
+PROCEDURE Narrow(bits: INTEGER; VAR short: INTEGER): BOOLEAN;
+VAR exponent, fraction, drop: INTEGER; ok: BOOLEAN;
+BEGIN
+  exponent := ASR(bits, 52) MOD 2048; fraction := bits MOD LSL(1, 52);
+  IF exponent = 2047 THEN ok := fraction MOD LSL(1, 29) = 0; short := 7F800000H + ASR(fraction, 29)
+  ELSIF (exponent = 0) & (fraction = 0) THEN ok := TRUE; short := 0
+  ELSIF exponent > 1150 THEN ok := FALSE
+  ELSIF exponent >= 897 THEN ok := fraction MOD LSL(1, 29) = 0; short := (exponent - 896) * 800000H + ASR(fraction, 29)
+  ELSIF exponent >= 874 THEN                         (* a multiple of 2^-149 below 2^-126 *)
+    drop := 926 - exponent; fraction := fraction + LSL(1, 52); ok := fraction MOD LSL(1, drop) = 0; short := ASR(fraction, drop)
+  ELSE ok := FALSE
+  END;
+  IF ok & (bits < 0) THEN INC(short, 80000000H) END;
+  IF ok THEN ASSERT(Widen(short) = bits) END
+RETURN ok
+END Narrow;
+
+(* ---- encoding ---- *)
+
+PROCEDURE Put*(VAR b: Buffer; byte: INTEGER);
+BEGIN b.at[b.n] := byte MOD 256; INC(b.n)
+END Put;
+
+(* The lowest bytes of a number, the highest of them first. *)
+PROCEDURE PutNumber*(VAR b: Buffer; value, width: INTEGER);
+BEGIN WHILE width > 0 DO DEC(width); Put(b, ASR(value, 8 * width)) END
+END PutNumber;
+
+PROCEDURE PutContents*(VAR b: Buffer; v: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := node[v].start TO node[v].start + node[v].size - 1 DO Put(b, store[i]) END
+END PutContents;
+
+(* A number of n fits in so many bytes, without a sign. *)
+PROCEDURE Fits*(n, width: INTEGER): BOOLEAN;
+BEGIN RETURN (width = 8) OR (n < LSL(1, 8 * width))
+END Fits;
+
+(* A size: in the marker itself, or behind the first marker whose width is enough. *)
+PROCEDURE PutSize(VAR b: Buffer; n, fixed, most, marker, width: INTEGER);
+BEGIN
+  IF n <= most THEN Put(b, fixed + n)
+  ELSE WHILE ~Fits(n, width) DO INC(marker); width := width * 2 END; Put(b, marker); PutNumber(b, n, width)
+  END
+END PutSize;
+
+(* The marker of an extension with a fixed size, or 0. *)
+PROCEDURE FixedExtension*(size: INTEGER): INTEGER;
+VAR marker: INTEGER;
+BEGIN
+  marker := 0;
+  CASE size OF 1: marker := 0D4H | 2: marker := 0D5H | 4: marker := 0D6H | 8: marker := 0D7H | 16: marker := 0D8H ELSE END
+RETURN marker
+END FixedExtension;
+
+(* The shortest encoding of node v, added to b. *)
+PROCEDURE Encode*(v: INTEGER; VAR b: Buffer);
+VAR n, x, short: INTEGER;
+BEGIN
+  n := node[v].int;
+  CASE node[v].kind OF
+    Null: Put(b, 0C0H)
+  | Boolean: Put(b, 0C2H + n)
+  | Integer:
+      IF node[v].big THEN Put(b, 0CFH); PutNumber(b, n, 8)
+      ELSIF n >= 0 THEN PutSize(b, n, 0, 127, 0CCH, 1)
+      ELSIF n >= -32 THEN Put(b, n)
+      ELSIF n >= -80H THEN Put(b, 0D0H); PutNumber(b, n, 1)
+      ELSIF n >= -8000H THEN Put(b, 0D1H); PutNumber(b, n, 2)
+      ELSIF n >= -80000000H THEN Put(b, 0D2H); PutNumber(b, n, 4)
+      ELSE Put(b, 0D3H); PutNumber(b, n, 8)
+      END
+  | Real: IF Narrow(n, short) THEN Put(b, 0CAH); PutNumber(b, short, 4) ELSE Put(b, 0CBH); PutNumber(b, n, 8) END
+  | Text: PutSize(b, node[v].size, 0A0H, 31, 0D9H, 1); PutContents(b, v)
+  | Bytes: PutSize(b, node[v].size, 0, -1, 0C4H, 1); PutContents(b, v)
+  | Array, Map:
+      IF node[v].kind = Array THEN PutSize(b, node[v].count, 90H, 15, 0DCH, 2)
+      ELSE PutSize(b, node[v].count DIV 2, 80H, 15, 0DEH, 2)
+      END;
+      x := node[v].first; WHILE x >= 0 DO Encode(x, b); x := node[x].next END
+  | Time:
+      IF (n < 0) OR (n >= LSL(1, 34)) THEN Put(b, 0C7H); Put(b, 12); Put(b, -1); PutNumber(b, node[v].nanos, 4); PutNumber(b, n, 8)
+      ELSIF (node[v].nanos = 0) & (n < LSL(1, 32)) THEN Put(b, 0D6H); Put(b, -1); PutNumber(b, n, 4)
+      ELSE Put(b, 0D7H); Put(b, -1); PutNumber(b, LSL(node[v].nanos, 34) + n, 8)
+      END
+  | Extension:
+      x := FixedExtension(node[v].size); IF x > 0 THEN Put(b, x) ELSE PutSize(b, node[v].size, 0, -1, 0C7H, 1) END;
+      Put(b, n); PutContents(b, v)
+  END
+END Encode;
+
+(* ---- equal keys ---- *)
+
+(* As keys: 0.0 and -0.0 are equal, and so are two maps with the same pairs in another order. *)
+PROCEDURE Same*(a, b: INTEGER): BOOLEAN;
+VAR same, found: BOOLEAN; i, x, y: INTEGER;
+BEGIN
+  same := (node[a].kind = node[b].kind) & (node[a].big = node[b].big) & (node[a].nanos = node[b].nanos)
+    & (node[a].size = node[b].size) & (node[a].count = node[b].count); i := 0;
+  IF same & (node[a].int # node[b].int) THEN
+    same := (node[a].kind = Real) & (LSL(node[a].int, 1) = 0) & (LSL(node[b].int, 1) = 0)
+  END;
+  WHILE same & (i < node[a].size) DO same := store[node[a].start + i] = store[node[b].start + i]; INC(i) END;
+  IF same & (node[a].kind = Array) THEN
+    x := node[a].first; y := node[b].first; WHILE same & (x >= 0) DO same := Same(x, y); x := node[x].next; y := node[y].next END
+  ELSIF same & (node[a].kind = Map) THEN
+    x := node[a].first;
+    WHILE same & (x >= 0) DO
+      y := node[b].first; found := FALSE;
+      WHILE ~found & (y >= 0) DO found := Same(x, y) & Same(node[x].next, node[y].next); y := node[node[y].next].next END;
+      same := found; x := node[node[x].next].next
+    END
+  END
+RETURN same
+END Same;
+
+(* Remember a key of a map. FALSE if the map has it already. *)
+PROCEDURE Remember(map, key: INTEGER): BOOLEAN;
+VAR h, i: INTEGER; found: BOOLEAN;
+BEGIN
+  h := node[key].int; IF (node[key].kind = Real) & (LSL(h, 1) = 0) THEN h := 0 END;
+  h := (map * 7919 + node[key].kind * 31 + h MOD 1000003 + node[key].nanos + node[key].count * 17) MOD Slots;
+  FOR i := node[key].start TO node[key].start + node[key].size - 1 DO h := (h * 131 + store[i]) MOD Slots END;
+  found := FALSE;
+  WHILE (slot[h] > 0) & ~found DO
+    found := (owner[h] = map) & Same(slot[h] - 1, key); IF ~found THEN h := (h + 1) MOD Slots END
+  END;
+  IF ~found THEN slot[h] := key + 1; owner[h] := map END
+RETURN ~found
+END Remember;
+
+PROCEDURE Forget;
+VAR i: INTEGER;
+BEGIN IF maps > 0 THEN FOR i := 0 TO Slots - 1 DO slot[i] := 0 END; maps := 0 END
+END Forget;
+
+(* ---- decoding ---- *)
+
+(* Read the message that starts at place at of the data. status and errorAt are what an event reader
+   says; end is the place behind the message. A key that is there twice does not
+   stop it: keyStatus and keyAt tell the first one. *)
+PROCEDURE Decode*(data: Buffer; at: INTEGER; VAR v, status, errorAt, end, keyStatus, keyAt: INTEGER);
+VAR seen, from: INTEGER;
+
+  PROCEDURE Fail(why, where: INTEGER);
+  BEGIN IF status = Ok THEN status := why; errorAt := where END
+  END Fail;
+
+  PROCEDURE Has(n: INTEGER): BOOLEAN;
+  BEGIN IF data.n - at < n THEN Fail(Truncated, data.n) END
+  RETURN status = Ok
+  END Has;
+
+  (* The next so many bytes as a number. All 64 bits of 8 bytes. *)
+  PROCEDURE Number(width: INTEGER): INTEGER;
+  VAR x: INTEGER;
+  BEGIN
+    x := 0;
+    IF Has(width) THEN WHILE width > 0 DO x := ORD(BITS(LSL(x, 8)) + BITS(data.at[at])); INC(at); DEC(width) END END
+  RETURN x
+  END Number;
+
+  PROCEDURE Signed(width: INTEGER): INTEGER;
+  VAR x: INTEGER;
+  BEGIN x := Number(width); IF (width < 8) & (x >= LSL(1, 8 * width - 1)) THEN DEC(x, LSL(1, 8 * width)) END
+  RETURN x
+  END Signed;
+
+  (* The first bad sequence of the text up to stop, by the table of RFC 3629. A text that is
+     cut off at the end of the data may stop inside a character. *)
+  PROCEDURE CheckText(stop: INTEGER; cut: BOOLEAN);
+  VAR i, lead, need, low, high, b: INTEGER; ok: BOOLEAN;
+  BEGIN
+    i := at;
+    WHILE (i < stop) & (status = Ok) DO
+      lead := i; b := data.at[i]; INC(i); need := 0; low := 80H; high := 0BFH; ok := TRUE;
+      IF b < 80H THEN
+      ELSIF (b >= 0C2H) & (b <= 0DFH) THEN need := 1
+      ELSIF (b >= 0E0H) & (b <= 0EFH) THEN need := 2; IF b = 0E0H THEN low := 0A0H ELSIF b = 0EDH THEN high := 9FH END
+      ELSIF (b >= 0F0H) & (b <= 0F4H) THEN need := 3; IF b = 0F0H THEN low := 90H ELSIF b = 0F4H THEN high := 8FH END
+      ELSE ok := FALSE
+      END;
+      WHILE ok & (need > 0) & (i < stop) DO
+        ok := (data.at[i] >= low) & (data.at[i] <= high); low := 80H; high := 0BFH; DEC(need); INC(i)
+      END;
+      IF ~ok OR (need > 0) & ~cut THEN Fail(InvalidText, lead) END
+    END
+  END CheckText;
+
+  PROCEDURE Contents(kind, n, start: INTEGER): INTEGER;
+  VAR v, stop: INTEGER;
+  BEGIN
+    v := New(kind);
+    IF status = Ok THEN
+      IF n > MaxSize - (at - from) THEN Fail(TooLarge, start)
+      ELSE
+        stop := at + n; IF stop > data.n THEN stop := data.n END;
+        IF kind = Text THEN CheckText(stop, at + n > data.n) END;
+        IF Has(n) THEN WHILE at < stop DO Keep(v, data.at[at]); INC(at) END END
+      END
+    END
+  RETURN v
+  END Contents;
+
+  PROCEDURE Ext(n, start: INTEGER): INTEGER;
+  VAR v, kind, both: INTEGER;
+  BEGIN
+    kind := Signed(1); v := -1;
+    IF kind # -1 THEN v := Contents(Extension, n, start); node[v].int := kind
+    ELSE
+      v := New(Time);
+      IF n = 4 THEN node[v].int := Number(4)
+      ELSIF n = 8 THEN both := Number(8); node[v].nanos := ASR(both, 34) MOD LSL(1, 30); node[v].int := both MOD LSL(1, 34)
+      ELSIF n = 12 THEN IF Has(12) THEN node[v].nanos := Number(4); node[v].int := Number(8) END
+      ELSE Fail(Corrupt, start)
+      END;
+      IF node[v].nanos > 999999999 THEN Fail(Corrupt, start) END
+    END
+  RETURN v
+  END Ext;
+
+  PROCEDURE Item(depth: INTEGER): INTEGER;
+  VAR v, m, start: INTEGER;
+
+    PROCEDURE Whole(n: INTEGER; unsigned: BOOLEAN);
+    BEGIN v := New(Integer); node[v].int := n; node[v].big := unsigned & (n < 0)
+    END Whole;
+
+    PROCEDURE Container(kind, n: INTEGER);
+    VAR i, x, map, last, place: INTEGER;
+    BEGIN
+      v := New(kind); last := -1;
+      IF status = Ok THEN
+        IF depth = MaxDepth THEN Fail(TooDeep, start) END;
+        IF kind = Map THEN n := 2 * n; INC(maps); map := maps END;
+        INC(seen, n); IF seen > MaxItems THEN Fail(TooMany, start) END;
+        i := 0;
+        WHILE (i < n) & (status = Ok) DO
+          place := at; x := Item(depth + 1); Append(v, x, last);
+          IF (kind = Map) & ~ODD(i) & (status = Ok) & ~Remember(map, x) & ((keyAt < 0) OR (place < keyAt)) THEN keyAt := place; keyStatus := Duplicate END;
+          INC(i)
+        END
+      END
+    END Container;
+
+  BEGIN
+    start := at; m := Number(1); v := -1;
+    IF status # Ok THEN v := New(Null)
+    ELSIF m <= 7FH THEN Whole(m, FALSE)
+    ELSIF m <= 8FH THEN Container(Map, m MOD 16)
+    ELSIF m <= 9FH THEN Container(Array, m MOD 16)
+    ELSIF m <= 0BFH THEN v := Contents(Text, m MOD 32, start)
+    ELSIF m >= 0E0H THEN Whole(m - 256, FALSE)
+    ELSE
+      CASE m OF
+        0C0H: v := New(Null)
+      | 0C1H: v := New(Null); Fail(Corrupt, start)
+      | 0C2H, 0C3H: v := New(Boolean); node[v].int := m - 0C2H
+      | 0C4H .. 0C6H: v := Contents(Bytes, Number(LSL(1, m - 0C4H)), start)
+      | 0C7H .. 0C9H: v := Ext(Number(LSL(1, m - 0C7H)), start)
+      | 0CAH: v := New(Real); node[v].int := Widen(Number(4))
+      | 0CBH: v := New(Real); node[v].int := Number(8)
+      | 0CCH .. 0CFH: Whole(Number(LSL(1, m - 0CCH)), TRUE)
+      | 0D0H .. 0D3H: Whole(Signed(LSL(1, m - 0D0H)), FALSE)
+      | 0D4H .. 0D8H: v := Ext(LSL(1, m - 0D4H), start)
+      | 0D9H .. 0DBH: v := Contents(Text, Number(LSL(1, m - 0D9H)), start)
+      | 0DCH, 0DDH: Container(Array, Number(LSL(2, m - 0DCH)))
+      | 0DEH, 0DFH: Container(Map, Number(LSL(2, m - 0DEH)))
+      END
+    END
+  RETURN v
+  END Item;
+
+BEGIN
+  Forget; status := Ok; errorAt := -1; keyStatus := Ok; keyAt := -1; from := at; seen := 1; v := Item(0); end := at
+END Decode;
+
+(* What the calls for whole messages say about it: nothing may follow if it is alone, and the keys
+   of each map are different. *)
+PROCEDURE Judge*(data: Buffer; at: INTEGER; alone: BOOLEAN; VAR v, status, errorAt, end: INTEGER);
+VAR keyStatus, keyAt: INTEGER;
+BEGIN
+  Decode(data, at, v, status, errorAt, end, keyStatus, keyAt);
+  IF status = Ok THEN
+    IF alone & (end < data.n) THEN status := Trailing; errorAt := end
+    ELSIF keyStatus # Ok THEN status := keyStatus; errorAt := keyAt
+    END
+  END
+END Judge;
+
+(* ---- one line that shows a message ---- *)
+
+PROCEDURE Hex*(VAR b: Buffer; x, digits: INTEGER);
+CONST Digits = "0123456789abcdef";
+BEGIN WHILE digits > 0 DO DEC(digits); Put(b, ORD(Digits[ASR(x, 4 * digits) MOD 16])) END
+END Hex;
+
+(* The tests write what they read in the same way: see tests/core/src/Dump.ob. *)
+PROCEDURE Dump*(v: INTEGER; VAR b: Buffer);
+VAR x, i: INTEGER;
+
+  PROCEDURE Contents;
+  VAR i: INTEGER;
+  BEGIN FOR i := node[v].start TO node[v].start + node[v].size - 1 DO Hex(b, store[i], 2) END; Put(b, ORD("."))
+  END Contents;
+
+BEGIN
+  CASE node[v].kind OF
+    Null: Put(b, ORD("n"))
+  | Boolean: IF node[v].int = 1 THEN Put(b, ORD("T")) ELSE Put(b, ORD("F")) END
+  | Integer: IF node[v].big THEN Put(b, ORD("u")) ELSE Put(b, ORD("i")) END; Hex(b, node[v].int, 16)
+  | Real: Put(b, ORD("r")); Hex(b, node[v].int, 16)
+  | Text: Put(b, ORD("s")); Contents
+  | Bytes: Put(b, ORD("y")); Contents
+  | Time: Put(b, ORD("t")); Hex(b, node[v].int, 16); Hex(b, node[v].nanos, 16)
+  | Extension: Put(b, ORD("x")); Hex(b, node[v].int, 2); Contents
+  | Array: Put(b, ORD("[")); x := node[v].first; WHILE x >= 0 DO Dump(x, b); x := node[x].next END; Put(b, ORD("]"))
+  | Map:
+      Put(b, ORD("{")); x := node[v].first; i := 0;
+      WHILE x >= 0 DO IF ~ODD(i) THEN Put(b, ORD("k")) END; Dump(x, b); x := node[x].next; INC(i) END; Put(b, ORD("}"))
+  END
+END Dump;
+END Codec.

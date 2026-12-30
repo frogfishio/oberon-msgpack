@@ -1,0 +1,149 @@
+MODULE MsgPack.Document;
+(* Changing a document. A Value never changes: each call here makes a new document, with other bytes in one place, and reads it. An array or
+   map says how many items it has and not how long it is, so only the head of the one around that place changes with it. *)
+IMPORT I := MsgPack.Internal, U := Bits.U64, SYSTEM;
+
+(* The bytes of v with new in place of what is between from and to. The array or map at holder gets more items or pairs by change. *)
+PROCEDURE Spliced(v: Value; holder, change, from, to: INTEGER; new: BYTES): BYTES;
+VAR b: Buffer; item: I.Item; at, stop, contents: INTEGER;
+BEGIN
+  at := Field(v, v.node, StartAt); stop := EndOf(v, v.node);
+  IF change # 0 THEN
+    EmitPart(b, v.data, at, Field(v, holder, StartAt) - at); Load(v, holder, item, contents); INC(item.arg, change); EmitItem(b, item); at := contents
+  END;
+  EmitPart(b, v.data, at, from - at); EmitPart(b, new, 0, LEN(new)); EmitPart(b, v.data, to, stop - to); Flush(b)
+RETURN Take(b.done)
+END Spliced;
+
+(* What a step needs that is not there: a map with one key, or an array. FALSE for an array that would begin with another index than 0. *)
+PROCEDURE Make(step: Step; VAR made: Buffer): BOOLEAN;
+VAR none: BYTES;
+BEGIN ASSERT(EmitPlain(made, step.kind, 1, 0, none) = Ok); EmitPart(made, step.source, 0, LEN(step.source))
+RETURN (step.kind = Map) OR (step.number = 0)
+END Make;
+
+(* Put the bytes of a value at the path. *)
+PROCEDURE Change(VAR doc: Value; path: STRING; new: BYTES): INTEGER;
+VAR found: Value; step, enter: Step; at, status, stop: INTEGER; valid, making, inserting: BOOLEAN; made: Buffer; bytes: BYTES; err: Error;
+BEGIN
+  found := doc; at := 0; status := Ok; valid := TRUE; making := doc.kind = None; inserting := FALSE;
+  WHILE valid & (at < LEN(path)) DO
+    valid := NextStep(path, at, step);
+    IF valid & (status = Ok) THEN
+      IF ~making THEN
+        status := Enter(found, step);
+        IF status = Missing THEN
+          IF found.kind = Null THEN making := TRUE; status := Ok; IF ~Make(step, made) THEN status := Missing END
+          ELSIF (found.kind = Map) OR (step.number = Count(found)) THEN making := TRUE; inserting := TRUE; status := Ok; enter := step
+          END
+        END
+      ELSIF ~Make(step, made) THEN status := Missing
+      END
+    END
+  END;
+  IF ~valid THEN status := InvalidPath
+  ELSIF status = Ok THEN
+    EmitPart(made, new, 0, LEN(new)); bytes := Written(made);
+    IF doc.kind = None THEN status := Adopt(bytes, doc, err)
+    ELSE
+      stop := EndOf(doc, found.node);
+      IF ~inserting THEN status := Adopt(Spliced(doc, 0, 0, Field(doc, found.node, StartAt), stop, bytes), doc, err)
+      ELSIF Count(found) = I.MaxSize THEN status := InvalidValue
+      ELSE status := Adopt(Spliced(doc, found.node, 1, stop, stop, enter.source + bytes), doc, err)
+      END
+    END
+  END
+RETURN status
+END Change;
+
+PROCEDURE ChangeTo(VAR doc: Value; path: STRING; kind, x, y: INTEGER; contents: BYTES): INTEGER;
+VAR new: Buffer; status: INTEGER;
+BEGIN IF EmitPlain(new, kind, x, y, contents) = Ok THEN status := Change(doc, path, Written(new)) ELSE status := InvalidValue END
+RETURN status
+END ChangeTo;
+
+PROCEDURE ChangeScalar(VAR doc: Value; path: STRING; kind, x, y: INTEGER): INTEGER;
+VAR none: BYTES;
+BEGIN RETURN ChangeTo(doc, path, kind, x, y, none)
+END ChangeScalar;
+
+(** Put a value at `path`, and make the arrays and maps of the path that are not there: with "users[0].name" in an empty map, `users`
+    becomes an array with one map. So a typing mistake in a path makes a new key, without an error.
+
+    It takes the place of the value that is there, or is a new key at the end of a map, or the next item of an array if the index is its
+    Count. A null on the way counts as nothing. A `doc` that nothing was read into becomes a new document. With the empty path, `doc` becomes
+    `item`. If `doc` is a part of a document, it becomes a document of its own, and the other is unchanged.
+
+    Missing for an index beyond the end. WrongType if the path goes through something else, InvalidPath if it is not written as `Get`
+    says, InvalidState for an `item` that nothing was read into. `doc` changes only on Ok.
+
+    Every Value that you took from the document before is unchanged. All that you did not change keeps its bytes.
+    Each call copies and reads the whole document. To fill a large one, take a Builder. *)
+PROCEDURE Set*(VAR doc: Value; path: STRING; item: Value): INTEGER;
+VAR status: INTEGER;
+BEGIN IF item.kind = None THEN status := InvalidState ELSE status := Change(doc, path, SourceOf(item, item.node)) END
+RETURN status
+END Set;
+
+(** Put an integer at `path`, as `Set` does. *)
+PROCEDURE SetInt*(VAR doc: Value; path: STRING; x: INTEGER): INTEGER;
+BEGIN RETURN ChangeScalar(doc, path, Integer, x, 0)
+END SetInt;
+
+(** Put an integer from 0 to 18446744073709551615 at `path`, as `Set` does. *)
+PROCEDURE SetUInt64*(VAR doc: Value; path: STRING; x: UINT64): INTEGER;
+BEGIN RETURN ChangeScalar(doc, path, I.Unsigned, U.ToWord(x), 0)
+END SetUInt64;
+
+(** Put a float at `path`, as `Set` does. *)
+PROCEDURE SetReal*(VAR doc: Value; path: STRING; x: REAL): INTEGER;
+BEGIN RETURN ChangeScalar(doc, path, Float, U.ToWord(SYSTEM.VAL(UINT64, x)), 0)
+END SetReal;
+
+(** Put true or false at `path`, as `Set` does. *)
+PROCEDURE SetBool*(VAR doc: Value; path: STRING; x: BOOLEAN): INTEGER;
+BEGIN RETURN ChangeScalar(doc, path, Boolean, ORD(x), 0)
+END SetBool;
+
+(** Put a text at `path`, as `Set` does. *)
+PROCEDURE SetText*(VAR doc: Value; path, x: STRING): INTEGER;
+BEGIN RETURN ChangeTo(doc, path, String, 0, 0, Encoded(x))
+END SetText;
+
+(** Put a byte string at `path`, as `Set` does. *)
+PROCEDURE SetBytes*(VAR doc: Value; path: STRING; x: BYTES): INTEGER;
+BEGIN RETURN ChangeTo(doc, path, ByteString, 0, 0, x)
+END SetBytes;
+
+(** Put null at `path`, as `Set` does. The key stays. `Remove` takes it away. *)
+PROCEDURE SetNull*(VAR doc: Value; path: STRING): INTEGER;
+BEGIN RETURN ChangeScalar(doc, path, Null, 0, 0)
+END SetNull;
+
+(** Put a moment at `path`, as `Set` does. InvalidValue unless the nanoseconds are 0 to 999999999. *)
+PROCEDURE SetTimestamp*(VAR doc: Value; path: STRING; seconds, nanos: INTEGER): INTEGER;
+BEGIN RETURN ChangeScalar(doc, path, Timestamp, seconds, nanos)
+END SetTimestamp;
+
+(** Put an extension at `path`, as `Set` does. InvalidValue for a type that `AddExtension` does not take. *)
+PROCEDURE SetExtension*(VAR doc: Value; path: STRING; type: INTEGER; data: BYTES): INTEGER;
+BEGIN RETURN ChangeTo(doc, path, Extension, type, 0, data)
+END SetExtension;
+
+(** Take the value at `path` away: in a map with its key, in an array so that the later items move up. The empty path empties `doc`, whose
+    Kind is then None.
+
+    Missing if there is nothing, and InvalidPath and WrongType as for `Get`. `doc` changes only on Ok. For the rest it is as `Set`: Values
+    that you took before are unchanged, all else keeps its bytes, and each call copies and reads the whole document. *)
+PROCEDURE Remove*(VAR doc: Value; path: STRING): INTEGER;
+VAR item, empty: Value; none: BYTES; err: Error; status: INTEGER;
+BEGIN
+  status := Get(doc, path, item);
+  IF status = Ok THEN
+    IF path = "" THEN doc := empty
+    ELSE status := Adopt(Spliced(doc, Field(doc, item.node, ParentAt), -1, Offset(item), EndOf(doc, item.node), none), doc, err)
+    END
+  END
+RETURN status
+END Remove;
+END MsgPack.Document.

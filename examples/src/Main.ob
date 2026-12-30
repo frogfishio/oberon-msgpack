@@ -1,0 +1,34 @@
+MODULE Main;
+IMPORT D := MsgPack.Document, C := IO.Console, Strings := Text;
+
+PROCEDURE Say(s: STRING);
+VAR ignored: INTEGER;
+BEGIN ignored := C.PrintLine(s)
+END Say;
+
+PROCEDURE main(): INTEGER;
+VAR b: D.Builder; data: BYTES; doc, scores, score: D.Value; err: D.Error; status, i, n: INTEGER;
+BEGIN
+  D.BeginMap(b);
+    D.PutText(b, "name", "Ada");
+    D.AddKey(b, "scores"); D.BeginArray(b); D.AddInt(b, 7); D.AddInt(b, 40); D.EndArray(b);
+    D.PutTimestamp(b, "seen", 1767139200, 0);
+  D.EndMap(b);
+  status := D.Finish(b, data, err);                  (* data is what you send *)
+
+  IF status = D.Ok THEN status := D.Parse(data, doc, err) END;
+  IF status # D.Ok THEN Say(D.Explain(err))
+  ELSE
+    Say(D.TextOr(doc, "name", "nobody"));
+    status := D.SetInt(doc, "scores[0]", 8);
+    IF status = D.Ok THEN status := D.Get(doc, "scores", scores) END;
+    IF status # D.Ok THEN Say("scores: " + D.Describe(status))
+    ELSE
+      i := 0;
+      WHILE D.Next(scores, i, score) DO
+        IF D.GetInt(score, "", n) = D.Ok THEN Say(D.Path(score) + " = " + Strings.FromInt(n)) END
+      END
+    END
+  END
+RETURN status END main;
+END Main.

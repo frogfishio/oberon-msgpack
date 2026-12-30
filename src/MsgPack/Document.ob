@@ -1,0 +1,299 @@
+(*! Do you have a whole MessagePack message and want values out of it? Then you need this one. Take MsgPack if the data comes in pieces or
+    the program has no heap. *)
+(** A MessagePack message as one value: read it by path, walk through it, change it, build it.
+
+    `Parse` takes the bytes and `LoadFile` a file. `GetInt(doc, "users[0].age", age)` and its sisters read by path, and `Next` walks through
+    an array or a map. `SetInt` and `Remove` change a document, and a `Builder` makes a new one. `Format` and `SaveFile` write it, always in
+    the shortest form. Nothing has to be closed. It needs a heap.
+
+    Every call that gives a status gives Ok, which is 0, or another of the constants here. `Describe` and `Explain` put it in words. *)
+MODULE MsgPack.Document;
+(* The names and numbers are those of CBOR.Document, as far as the formats are the same. *)
+IMPORT C := MsgPack, I := MsgPack.Internal, Strings := Text;
+
+CONST
+  (** It worked. *)
+  Ok* = 0;
+  (** There is no value at that path. *)
+  Missing* = 1;
+  (** There is a value at that path, but of another kind. *)
+  WrongType* = 2;
+  (** The path is not written correctly. `Get` says how a path is written. *)
+  InvalidPath* = 3;
+  (** The bytes are not MessagePack. *)
+  Syntax* = 4;
+  (** A map has the same key twice, perhaps written in two ways. *)
+  Duplicate* = 5;
+  (** A text is not UTF-8. *)
+  InvalidUTF8* = C.InvalidUTF8;
+  (** The variable cannot hold the number. *)
+  Overflow* = 7;
+  (** The input is over one of the Limits, or promises more than they allow: a text that is too long, more items than `entries`, or so many that
+      they cannot fit in `bytes`, with one byte for each. *)
+  TooLarge* = C.TooLarge;
+  (** A limit is below 1, or the position is outside the data. *)
+  InvalidRange* = C.InvalidRange;
+  (** There is not enough memory to read the file. *)
+  NoSpace* = C.NoSpace;
+  (** There is no such file. *)
+  FileMissing* = 11;
+  (** The file cannot be read. *)
+  CannotRead* = 12;
+  (** The calls do not fit together, such as a value in a map without a key, or nothing was read into a Value. *)
+  InvalidState* = C.InvalidState;
+  (** MessagePack cannot say this: an extension type outside -128 to 127, nanoseconds outside 0 to 999999999, or a text, byte string, array or
+      map of more than 4294967295. *)
+  InvalidValue* = C.InvalidValue;
+  (** The file cannot be written. The old one, if there was one, is as it was. *)
+  CannotWrite* = 17;
+
+  (** The kind of a Value that nothing was read into. *)
+  None* = 0;
+  (** The kind of a map. *)
+  Map* = C.Map;
+  (** The kind of an array. *)
+  Array* = C.Array;
+  (** The kind of a text. *)
+  String* = C.String;
+  (** The kind of an integer. *)
+  Integer* = 4;
+  (** The kind of a float of 32 or 64 bits. 1.0 is a float and never an integer. *)
+  Float* = C.Float;
+  (** The kind of true and false. *)
+  Boolean* = C.Boolean;
+  (** The kind of null, which the specification calls nil. *)
+  Null* = C.Null;
+  (** The kind of a byte string. *)
+  ByteString* = C.ByteString;
+  (** The kind of an extension that is no timestamp: a type and bytes. `GetExtension` gives both. *)
+  Extension* = C.Extension;
+  (** The kind of a moment, the extension type -1. `GetTimestamp` gives it. *)
+  Timestamp* = C.Timestamp;
+
+  (* What is wrong, for Explain, if no status of MsgPack or Duplicate says it. *)
+  Nothing = 100;
+  WantsKey = 101; IsWhole = 102; KeyAlone = 103; NoMap = 104; NoOpenMap = 105; NoOpenArray = 106;
+  IsNone = 107; IsEmpty = 108; StillOpen = 109; BadType = 110; BadNanos = 111; TooLong = 112;
+  ReadDenied = 120; WriteDenied = 121; IsDirectory = 122; BadName = 123; NoFolder = 124; DiskFull = 125;
+
+TYPE
+  (** A document, or any value in it: both are read in the same way. It is a plain value: a copy is independent, stays valid for as
+      long as you keep it, and nothing has to be closed. It keeps the bytes of its whole document in memory. *)
+  Value* = RECORD
+    data: BYTES;                 (* The message, as it came. *)
+    index, ranks: BYTES;         (* The nodes, and the keys of each map in order. See Read.ob. *)
+    width: INTEGER;              (* Of each number in the two. *)
+    node, kind: INTEGER
+  END;
+
+  (** What a document may cost. Start from `Defaults`: in a new Limits all numbers are 0, and that is InvalidRange.
+
+      `bytes`: the size of the input. From 2147483648 on, the index of every document has numbers of 8 bytes and not of 4.
+      `depth`: how many arrays and maps may be inside each other.
+      `entries`: how many values and keys of every kind there may be.
+      `rawText`: accept texts that are not UTF-8. Senders from before 2013 write bytes as texts. `GetRawText` reads them, and `GetText`
+      gives InvalidUTF8.
+
+      No limit has a highest value. If you raise them, you take over what they protect: a small hostile message can take much time
+      and memory. *)
+  Limits* = RECORD
+    bytes*, depth*, entries*: INTEGER;
+    rawText*: BOOLEAN
+  END;
+
+  (** What went wrong, and where. `Explain` makes a sentence of it.
+
+      `code`: the same status as the call gave.
+      `name`: the name of a file, empty for other input.
+      `offset`: where in the input, in bytes from 0. -1 if it is about no place.
+      `path`: the array or map around that place. Empty for the document itself. If the place is inside a key, it is the map with that key.
+      `key`: for Duplicate, the path that is there twice. If it is inside a key that is itself a map, it is the path in that key.
+      `first`: for Duplicate, where the key was before, in bytes from 0. Otherwise -1.
+      `call`: for a mistake with a Builder, which of your calls it was, from 1. Otherwise 0.
+      `cut`: the input ends in the middle of the value. If more bytes can still come, wait for them and read again. *)
+  Error* = RECORD
+    code*: INTEGER;
+    name*: STRING;
+    offset*: INTEGER;
+    path*, key*: STRING;
+    first*, call*: INTEGER;
+    cut*: BOOLEAN;
+    reason: INTEGER
+  END;
+
+(* ---- Errors ---- *)
+
+(** A status in a few words, for a message: "there is no value at that path". *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Ok: s := "no error"
+  | Missing: s := "there is no value at that path"
+  | WrongType: s := "the value has another type"
+  | InvalidPath: s := "the path is not written correctly"
+  | Syntax: s := "this is not MessagePack"
+  | Duplicate: s := "a key is defined twice"
+  | InvalidUTF8: s := "this is not UTF-8"
+  | Overflow: s := "the number is out of range"
+  | TooLarge: s := "the document is larger than the limits"
+  | InvalidRange: s := "the limits or the position are out of range"
+  | NoSpace: s := "there is not enough memory"
+  | FileMissing: s := "the file does not exist"
+  | CannotRead: s := "the file cannot be read"
+  | InvalidState: s := "the calls do not fit together"
+  | InvalidValue: s := "MessagePack has no room for this value"
+  | CannotWrite: s := "the file cannot be written"
+  ELSE s := "unknown status"
+  END
+RETURN s
+END Describe;
+
+(* Not longer than a message should be. *)
+PROCEDURE Short(s: STRING): STRING;
+CONST Long = 200;   (* LIMITS.md#length-of-a-name *)
+BEGIN IF LEN(s) > Long THEN ASSERT(Strings.Substr(s, 0, Long, s)); s := s + "..." END
+RETURN s
+END Short;
+
+PROCEDURE Reason(err: Error): STRING;
+VAR s: STRING;
+BEGIN
+  CASE err.reason OF
+    Nothing: s := "expected a value, but there is nothing here"
+  | C.Truncated: s := "expected the rest of the value, but the input ends"
+  | C.Malformed: s := "no value begins like this"
+  | C.Trailing: s := "expected nothing more after the value"
+  | Duplicate:
+    s := "the key " + Short(err.key);
+    IF err.first < 0 THEN s := s + " is there twice" ELSE s := s + " is already defined at byte " + Strings.FromInt(err.first) END
+  | C.InvalidUTF8: s := "this text is not UTF-8"
+  | C.TooLarge: s := "the input is larger than the limit"
+  | C.TooMany: s := "there are more values than the limit"
+  | C.TooDeep: s := "this is nested deeper than the limit"
+  | WantsKey: s := "a value in a map needs a key before it"
+  | IsWhole: s := "the document is already complete"
+  | KeyAlone: s := "the key before this has no value"
+  | NoMap: s := "a key belongs only in a map"
+  | NoOpenMap: s := "there is no map to end here"
+  | NoOpenArray: s := "there is no array to end here"
+  | IsNone: s := "nothing was read into this value"
+  | IsEmpty: s := "nothing was added"
+  | StillOpen: s := "an array or a map is not ended"
+  | BadType: s := "the type of an extension is -128 to 127, and -1 is for timestamps"
+  | BadNanos: s := "the nanoseconds of a timestamp are 0 to 999999999"
+  | TooLong: s := "this has more than 4294967295 bytes or items"
+  | ReadDenied: s := "no permission to read the file"
+  | WriteDenied: s := "no permission to write the file"
+  | IsDirectory: s := "this is a directory, not a file"
+  | BadName: s := "this is not a valid file name"
+  | NoFolder: s := "the folder does not exist"
+  | DiskFull: s := "there is no space left for the file"
+  ELSE s := Describe(err.code)
+  END
+RETURN s
+END Reason;
+
+(** The error as one sentence, with its place: "byte 7, in users[0]: this text is not UTF-8". It can hold keys of the document, but never a
+    value. Control characters in it are escaped, or a ? in the name of a file, so it can go into a log. *)
+PROCEDURE Explain*(err: Error): STRING;
+VAR s, name: STRING; i: INTEGER;
+
+  PROCEDURE Add(VAR s: STRING; part: STRING);
+  BEGIN IF LEN(s) > 0 THEN s := s + ", " END; s := s + part
+  END Add;
+
+BEGIN
+  name := Short(err.name);
+  FOR i := 0 TO LEN(name) - 1 DO IF IsUnsafe(ORD(name[i])) THEN s := s + "?" ELSE s := s + STR(name[i]) END END;
+  IF err.offset >= 0 THEN Add(s, "byte " + Strings.FromInt(err.offset)) ELSIF err.call > 0 THEN Add(s, "call " + Strings.FromInt(err.call)) END;
+  IF err.path # "" THEN Add(s, "in " + Short(err.path)) END;
+  IF LEN(s) > 0 THEN s := s + ": " END
+RETURN s + Reason(err)
+END Explain;
+
+(* ---- Parsing ---- *)
+
+(** Set the limits that `Parse` uses: 16777216 bytes, a depth of 100, and 2000000 entries, and every text must be UTF-8. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.bytes := 16777216; limits.depth := 100; limits.entries := 2000000; limits.rawText := FALSE   (* LIMITS.md#defaults-of-a-document *)
+END Defaults;
+
+PROCEDURE Refuse(VAR err: Error; code, reason, offset: INTEGER);
+VAR blank: Error;
+BEGIN blank.code := code; blank.reason := reason; blank.offset := offset; blank.first := -1; err := blank
+END Refuse;
+
+PROCEDURE CodeOf(reason: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  CASE reason OF
+    C.Ok: code := Ok
+  | C.Truncated, C.Malformed, C.Trailing: code := Syntax
+  | Duplicate: code := Duplicate
+  | C.InvalidUTF8: code := InvalidUTF8
+  | C.TooLarge, C.TooMany, C.TooDeep: code := TooLarge
+  END
+RETURN code
+END CodeOf;
+
+(* Read what the job says. doc changes only on Ok. err is always set anew. *)
+PROCEDURE Read(VAR job: Job; VAR doc: Value; VAR err: Error): INTEGER;
+VAR v, at: Value;
+BEGIN
+  IF (job.limits.bytes < 1) OR (job.limits.depth < 1) OR (job.limits.entries < 1) THEN Refuse(err, InvalidRange, C.Ok, -1)
+  ELSE
+    Run(job, v); Refuse(err, CodeOf(job.reason), job.reason, job.failed);
+    IF job.reason = C.Ok THEN doc := v
+    ELSIF job.reason = Duplicate THEN
+      at := v; at.node := job.holder; err.path := MapPath(at);
+      at.node := PartOf(v, job.holder, 2 * Pairs(v, job.holder), 2 * job.second + 1); err.key := Path(at);
+      err.first := job.origin + Field(v, PartOf(v, job.holder, 2 * Pairs(v, job.holder), 2 * job.first), StartAt)
+    ELSE
+      err.path := job.path; err.cut := job.reason = C.Truncated;
+      IF err.cut & (job.origin = LEN(job.source)) THEN err.reason := Nothing END
+    END
+  END
+RETURN err.code
+END Read;
+
+(** Read one document as `Parse` does, but with your own limits. InvalidRange if one of them is below 1.
+    `doc` changes only on Ok. `err` is always set. *)
+PROCEDURE ParseWithin*(data: BYTES; limits: Limits; VAR doc: Value; VAR err: Error): INTEGER;
+VAR job: Job;
+BEGIN job.source := data; job.limits := limits; job.alone := TRUE
+RETURN Read(job, doc, err)
+END ParseWithin;
+
+(** Read one document, with the limits of `Defaults`. Numbers and lengths may be written longer than they need to be. It is refused if a key
+    is there twice, if bytes follow after the value, or if a text is not UTF-8.
+    `doc` changes only on Ok. `err` is always set. *)
+PROCEDURE Parse*(data: BYTES; VAR doc: Value; VAR err: Error): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ParseWithin(data, limits, doc, err)
+END Parse;
+
+(** Read as `ParseNext` does, but with your own limits. They hold for each value, not for all of them together. *)
+PROCEDURE ParseNextWithin*(data: BYTES; limits: Limits; VAR at: INTEGER; VAR doc: Value; VAR err: Error): INTEGER;
+VAR job: Job; status: INTEGER;
+BEGIN
+  IF (at < 0) OR (at > LEN(data)) THEN Refuse(err, InvalidRange, C.Ok, -1); status := InvalidRange
+  ELSE
+    job.source := data; job.origin := at; job.limits := limits; status := Read(job, doc, err);
+    IF status = Ok THEN INC(at, job.size) END
+  END
+RETURN status
+END ParseNextWithin;
+
+(** Read the value that begins at `data[at]`, and set `at` to where it ends: for many values, one after the other. Call it while `at` is less
+    than LEN(data). The limits of `Defaults` hold for each value. If more data can still come, Syntax with err.cut means that you should wait
+    for it. A value that promises to be over the limits gives TooLarge at once, so you never wait for that one.
+    `at` and `doc` change only on Ok. `err` is always set, and err.offset counts from the start of `data`. Offset(doc) counts from the
+    start of this value. *)
+PROCEDURE ParseNext*(data: BYTES; VAR at: INTEGER; VAR doc: Value; VAR err: Error): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ParseNextWithin(data, limits, at, doc, err)
+END ParseNext;
+END MsgPack.Document.

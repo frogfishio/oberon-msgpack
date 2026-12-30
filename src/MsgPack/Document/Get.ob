@@ -1,0 +1,364 @@
+MODULE MsgPack.Document;
+(* Reading a Value by path. *)
+IMPORT C := MsgPack, I := MsgPack.Internal, Strings := Text, U := Bits.U64, SYSTEM;
+
+TYPE
+  (* One step of a path. *)
+  Step = RECORD
+    kind: INTEGER;               (* Of what it goes into: Array or Map. *)
+    number: INTEGER;             (* The index. *)
+    wanted, source: BYTES        (* The key in the form that equal keys share, and as the path has it. *)
+  END;
+
+(* ---- Reading a path ---- *)
+
+PROCEDURE CharAt(s: STRING; at: INTEGER): INTEGER;
+VAR c: INTEGER;
+BEGIN c := -1; IF at < LEN(s) THEN c := ORD(s[at]) END
+RETURN c
+END CharAt;
+
+PROCEDURE HexDigit(c: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := -1; IF IsDigit(c) THEN n := c - 48 ELSIF (c >= ORD("a")) & (c <= ORD("f")) THEN n := c - 87 ELSIF (c >= ORD("A")) & (c <= ORD("F")) THEN n := c - 55 END
+RETURN n
+END HexDigit;
+
+(* Four hexadecimal digits, or -1. *)
+PROCEDURE HexAt(s: STRING; at: INTEGER): INTEGER;
+VAR i, c, n: INTEGER;
+BEGIN
+  n := 0; i := 0; WHILE (n >= 0) & (i < 4) DO c := HexDigit(CharAt(s, at + i)); INC(i); IF c < 0 THEN n := -1 ELSE n := 16 * n + c END END   (* LIMITS.md#fixed-by-the-standard *)
+RETURN n
+END HexAt;
+
+(* One key in quotes. In double quotes it has the escapes of JSON, in single
+   quotes none. *)
+PROCEDURE QuotedKey(path: STRING; VAR at: INTEGER; VAR key: STRING): BOOLEAN;
+VAR s, part: STRING; quote, c, low, from: INTEGER; ok: BOOLEAN;
+BEGIN
+  quote := CharAt(path, at); INC(at); from := at; ok := TRUE;
+  WHILE ok & (CharAt(path, at) # quote) DO
+    c := CharAt(path, at);
+    IF c < 0 THEN ok := FALSE
+    ELSIF (c = ORD("\\")) & (quote = ORD("\"")) THEN
+      ASSERT(Strings.Substr(path, from, at - from, part)); c := CharAt(path, at + 1); INC(at, 2);
+      IF c = ORD("b") THEN c := 8 ELSIF c = ORD("f") THEN c := 12 ELSIF c = ORD("n") THEN c := 10
+      ELSIF c = ORD("r") THEN c := 13 ELSIF c = ORD("t") THEN c := 9
+      ELSIF c = ORD("u") THEN
+        c := HexAt(path, at); INC(at, 4);
+        IF (c >= 0D800H) & (c < 0DC00H) & (CharAt(path, at) = ORD("\\")) & (CharAt(path, at + 1) = ORD("u")) THEN
+          low := HexAt(path, at + 2); INC(at, 6);
+          IF (low >= 0DC00H) & (low < 0E000H) THEN c := 10000H + (c - 0D800H) * 1024 + low - 0DC00H ELSE c := -1 END
+        END
+      ELSIF (c # ORD("\"")) & (c # ORD("\\")) & (c # ORD("/")) THEN c := -1 END;
+      ok := (c >= 0) & ((c < 0D800H) OR (c >= 0E000H)); from := at;
+      IF ok THEN s := TakeText(s) + (part + STR(CHR(c))) END
+    ELSE INC(at) END
+  END;
+  IF ok THEN ASSERT(Strings.Substr(path, from, at - from, part)); key := TakeText(s) + part; INC(at) END
+RETURN ok
+END QuotedKey;
+
+(* Digits, and the character after them. n is 64 bits without a sign. *)
+PROCEDURE Number(path: STRING; VAR at: INTEGER; end: CHAR; VAR n: INTEGER): BOOLEAN;
+VAR from: INTEGER; ok: BOOLEAN; u: UINT64;
+BEGIN
+  from := at; ok := TRUE; u := U.FromWord(0);
+  WHILE ok & IsDigit(CharAt(path, at)) DO
+    ok := U.Multiply(u, U.FromWord(10), u) & U.Add(u, U.FromWord(CharAt(path, at) - 48), u); INC(at)
+  END;
+  n := U.ToWord(u); ok := ok & (at > from) & (CharAt(path, at) = ORD(end)); INC(at)
+RETURN ok
+END Number;
+
+PROCEDURE WantItem(VAR step: Step; item: I.Item; contents: BYTES);
+VAR b: Buffer;
+BEGIN EmitItem(b, item); step.wanted := Written(b) + contents; step.source := step.wanted
+END WantItem;
+
+PROCEDURE WantText(VAR step: Step; s: STRING);
+VAR item: I.Item; text: BYTES;
+BEGIN text := Encoded(s); item.kind := String; item.arg := LEN(text); WantItem(step, item, text)
+END WantText;
+
+(* A key of any kind, from its bytes in any valid form. *)
+PROCEDURE WantBytes(VAR step: Step; source: BYTES): BOOLEAN;
+VAR job: Job; v: Value;
+BEGIN
+  job.source := source; job.alone := TRUE; NoLimits(source, job.limits); Run(job, v);
+  IF job.reason = C.Ok THEN step.source := source; step.wanted := Shortest(v, TRUE) END
+RETURN job.reason = C.Ok
+END WantBytes;
+
+(* A key between braces. *)
+PROCEDURE BracedKey(path: STRING; VAR at: INTEGER; VAR step: Step): BOOLEAN;
+VAR n, high, low: INTEGER; ok: BOOLEAN; b: Buffer; item: I.Item; none: BYTES;
+BEGIN
+  INC(at);
+  IF CharAt(path, at) = ORD("=") THEN
+    INC(at); ok := TRUE;
+    WHILE ok & (CharAt(path, at) # ORD("}")) DO
+      high := HexDigit(CharAt(path, at)); low := HexDigit(CharAt(path, at + 1)); ok := (high >= 0) & (low >= 0); INC(at, 2);
+      IF ok THEN Emit(b, 16 * high + low) END
+    END;
+    INC(at); ok := ok & WantBytes(step, Written(b))
+  ELSIF CharAt(path, at) = ORD("-") THEN
+    INC(at); ok := Number(path, at, "}", n);
+    IF ok & (n # 0) THEN item.arg := U.ToWord(U.WrapSubtract(U.FromWord(n), U.FromWord(1))); item.kind := I.Negative; ok := item.arg >= 0
+    ELSE item.kind := I.Unsigned
+    END;
+    IF ok THEN WantItem(step, item, none) END
+  ELSE ok := Number(path, at, "}", n); item.kind := I.Unsigned; item.arg := n; IF ok THEN WantItem(step, item, none) END
+  END
+RETURN ok
+END BracedKey;
+
+(* The step at the place at, which moves past it. FALSE if the path is wrong there. *)
+PROCEDURE NextStep(path: STRING; VAR at: INTEGER; VAR step: Step): BOOLEAN;
+VAR ok: BOOLEAN; from, c: INTEGER; name: STRING; blank: Step;
+BEGIN
+  step := blank; c := CharAt(path, at);
+  IF c = ORD("[") THEN
+    step.kind := Array; INC(at); ok := Number(path, at, "]", step.number); IF step.number < 0 THEN step.number := 7FFFFFFFFFFFFFFFH END
+  ELSIF c = ORD("{") THEN step.kind := Map; ok := BracedKey(path, at, step)
+  ELSE
+    step.kind := Map; ok := TRUE; IF at > 0 THEN ok := c = ORD("."); INC(at) END;
+    IF ok & ((CharAt(path, at) = ORD("\"")) OR (CharAt(path, at) = ORD("'"))) THEN ok := QuotedKey(path, at, name)
+    ELSIF ok THEN
+      from := at; WHILE IsBare(CharAt(path, at)) DO INC(at) END;
+      ok := at > from; IF ok THEN ASSERT(Strings.Substr(path, from, at - from, name)) END
+    END;
+    IF ok THEN WantText(step, name) END
+  END
+RETURN ok
+END NextStep;
+
+(* Below, at or above 0: the key before, equal to or after the key at node. *)
+PROCEDURE CompareKey(wanted: BYTES; v: Value; node: INTEGER): INTEGER;
+VAR item: I.Item; head: I.Head; b: Buffer; none: Table; whole: BYTES; contents, order, i, n, size: INTEGER;
+BEGIN
+  Load(v, node, item, contents); order := 0; i := 0; size := LEN(wanted);
+  IF Parts(item) > 0 THEN
+    EmitValue(b, v, none, node, TRUE, size + 1); whole := Written(b); n := LEN(whole);
+    WHILE (order = 0) & (i < size) & (i < n) DO order := wanted[i] - whole[i]; INC(i) END
+  ELSE
+    Fold(item); I.PutItem(item, head, n);
+    WHILE (order = 0) & (i < size) & (i < n) DO order := wanted[i] - head[i]; INC(i) END;
+    IF I.HasContents(item.kind) THEN WHILE (order = 0) & (i < size) DO order := wanted[i] - v.data[contents + i - n]; INC(i) END END
+  END
+RETURN order
+END CompareKey;
+
+(* The pair of a map with this key. *)
+PROCEDURE Seek(v: Value; wanted: BYTES; VAR pair: INTEGER): BOOLEAN;
+VAR low, high, middle, count, order: INTEGER; found: BOOLEAN; none: Table;
+BEGIN
+  low := 0; count := Count(v); high := count; found := FALSE;
+  WHILE (low < high) & ~found DO
+    middle := (low + high) DIV 2; pair := Ranked(v, none, v.node, middle); order := CompareKey(wanted, v, PartOf(v, v.node, 2 * count, 2 * pair));
+    IF order < 0 THEN high := middle ELSIF order > 0 THEN low := middle + 1 ELSE found := TRUE END
+  END
+RETURN found
+END Seek;
+
+(* Go from item to a part of it. Below a null there is nothing, as below an empty map. *)
+PROCEDURE Enter(VAR item: Value; step: Step): INTEGER;
+VAR status, index: INTEGER;
+BEGIN
+  status := Missing;
+  IF (item.kind # None) & (item.kind # Null) THEN
+    IF item.kind # step.kind THEN status := WrongType
+    ELSIF item.kind = Array THEN index := step.number; IF Next(item, index, item) THEN status := Ok END
+    ELSIF Seek(item, step.wanted, index) THEN ASSERT(Next(item, index, item)); status := Ok
+    END
+  END
+RETURN status
+END Enter;
+
+(* ---- Reading by path ---- *)
+
+(** The value at `path` in `v`. The empty path is `v` itself.
+
+    A path is one step after the other: a text key, or [n] for a position in an array, from 0: users[0].'a.example'.port. A dot stands only
+    before a text key that is not the first step, never before [ or {: a.b[2]{3}.c, and not a.b.[2]. A key that has more than
+    letters, digits, - and _ stands in quotes, as `Quote` writes it. In double quotes it has the escapes of JSON, so "a\"b\\c" is the key
+    a"b\c. In single quotes nothing is an escape, so 'a"b\c' is the same key, and a key with a ' cannot be written like this.
+    An integer key stands in braces, {3} or {-2}, as `Label` writes it. {=c3} is a key of any other kind, by its bytes in hexadecimal digits.
+
+    Missing if there is nothing: no such key or index. WrongType if a step does not fit, such as a key where an array is. InvalidPath if it is
+    not written like this. `item` changes only on Ok. *)
+PROCEDURE Get*(v: Value; path: STRING; VAR item: Value): INTEGER;
+VAR found: Value; status, at: INTEGER; step: Step; valid: BOOLEAN;
+BEGIN
+  found := v; valid := TRUE; status := Ok; at := 0;
+  IF v.kind = None THEN status := Missing END;
+  WHILE valid & (at < LEN(path)) DO
+    valid := NextStep(path, at, step);
+    IF valid & (status = Ok) THEN status := Enter(found, step) END
+  END;
+  IF ~valid THEN status := InvalidPath ELSIF status = Ok THEN item := found END
+RETURN status
+END Get;
+
+PROCEDURE GetItem(v: Value; path: STRING; kind: INTEGER; VAR found: Value; VAR item: I.Item; VAR contents: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Get(v, path, found);
+  IF status = Ok THEN IF found.kind # kind THEN status := WrongType ELSE Load(found, found.node, item, contents) END END
+RETURN status
+END GetItem;
+
+(** The integer at `path`. Overflow if it is over the largest INTEGER; `GetUInt64` has it then. 1.0 is a float, so it is a WrongType.
+    `value` changes only on Ok. *)
+PROCEDURE GetInt*(v: Value; path: STRING; VAR value: INTEGER): INTEGER;
+VAR found: Value; item: I.Item; status, contents: INTEGER;
+BEGIN
+  status := GetItem(v, path, Integer, found, item, contents);
+  IF status = Ok THEN
+    IF item.arg < 0 THEN status := Overflow ELSIF item.kind = I.Unsigned THEN value := item.arg ELSE value := -1 - item.arg END
+  END
+RETURN status
+END GetInt;
+
+(** The integer at `path`, from 0 to 18446744073709551615. Overflow if it is below 0. `value` changes only on Ok. *)
+PROCEDURE GetUInt64*(v: Value; path: STRING; VAR value: UINT64): INTEGER;
+VAR found: Value; item: I.Item; status, contents: INTEGER;
+BEGIN
+  status := GetItem(v, path, Integer, found, item, contents);
+  IF status = Ok THEN IF item.kind = I.Negative THEN status := Overflow ELSE value := U.FromWord(item.arg) END END
+RETURN status
+END GetUInt64;
+
+(** The float at `path`, bit for bit: NaN and infinity are values as every other. An integer is a WrongType, also 1. Many senders write 1.0 as the
+    integer 1; `GetNumber` takes both.
+    `value` changes only on Ok. *)
+PROCEDURE GetReal*(v: Value; path: STRING; VAR value: REAL): INTEGER;
+VAR found: Value; item: I.Item; status, contents: INTEGER;
+BEGIN
+  status := GetItem(v, path, Float, found, item, contents); IF status = Ok THEN value := SYSTEM.VAL(REAL, U.FromWord(item.arg)) END
+RETURN status
+END GetReal;
+
+(** The float or integer at `path`. Overflow for an integer that a REAL cannot hold exactly: nothing is rounded.
+    `value` changes only on Ok. *)
+PROCEDURE GetNumber*(v: Value; path: STRING; VAR value: REAL): INTEGER;
+CONST Edge = 9223372036854775808.0; Step = 2048;   (* LIMITS.md#fixed-by-the-standard *)
+VAR found: Value; item: I.Item; status, contents, n: INTEGER; x: REAL;
+BEGIN
+  status := GetReal(v, path, value);
+  IF status = WrongType THEN
+    status := GetItem(v, path, Integer, found, item, contents); n := item.arg;
+    IF (status = Ok) & (n < 0) THEN                    (* 2^63 or more: there a REAL has every 2048th integer *)
+      IF n MOD Step = 0 THEN value := FLT(ASR(n, 11) MOD 20000000000000H) * 2048.0 ELSE status := Overflow END   (* LIMITS.md#fixed-by-the-standard *)
+    ELSIF status = Ok THEN
+      IF item.kind = I.Negative THEN n := -1 - n END;
+      x := FLT(n); IF x < Edge THEN IF FLOOR(x) = n THEN value := x ELSE status := Overflow END ELSE status := Overflow END
+    END
+  END
+RETURN status
+END GetNumber;
+
+(** The boolean at `path`. `value` changes only on Ok. *)
+PROCEDURE GetBool*(v: Value; path: STRING; VAR value: BOOLEAN): INTEGER;
+VAR found: Value; item: I.Item; status, contents: INTEGER;
+BEGIN status := GetItem(v, path, Boolean, found, item, contents); IF status = Ok THEN value := item.arg = 1 END
+RETURN status
+END GetBool;
+
+(** The text at `path`. InvalidUTF8 if it is not UTF-8, which can only be if the Limits allowed it; `GetRawText` has it then.
+    `value` changes only on Ok. *)
+PROCEDURE GetText*(v: Value; path: STRING; VAR value: STRING): INTEGER;
+VAR found: Value; item: I.Item; status, contents: INTEGER;
+BEGIN
+  status := GetItem(v, path, String, found, item, contents);
+  IF status = Ok THEN IF ~TextAt(found, found.node, value) THEN status := InvalidUTF8 END END
+RETURN status
+END GetText;
+
+(** The bytes of the text at `path`, whether they are UTF-8 or not. `value` changes only on Ok. *)
+PROCEDURE GetRawText*(v: Value; path: STRING; VAR value: BYTES): INTEGER;
+VAR found: Value; item: I.Item; status, contents: INTEGER;
+BEGIN status := GetItem(v, path, String, found, item, contents); IF status = Ok THEN value := Slice(found.data, contents, item.arg) END
+RETURN status
+END GetRawText;
+
+(** The byte string at `path`. `value` changes only on Ok. *)
+PROCEDURE GetBytes*(v: Value; path: STRING; VAR value: BYTES): INTEGER;
+VAR found: Value; item: I.Item; status, contents: INTEGER;
+BEGIN status := GetItem(v, path, ByteString, found, item, contents); IF status = Ok THEN value := Slice(found.data, contents, item.arg) END
+RETURN status
+END GetBytes;
+
+(** The moment at `path`: seconds since 1970, which can be below 0, and the 0 to 999999999 nanoseconds after them. Both change only on Ok. *)
+PROCEDURE GetTimestamp*(v: Value; path: STRING; VAR seconds, nanos: INTEGER): INTEGER;
+VAR found: Value; item: I.Item; status, contents: INTEGER;
+BEGIN status := GetItem(v, path, Timestamp, found, item, contents); IF status = Ok THEN seconds := item.seconds; nanos := item.nanos END
+RETURN status
+END GetTimestamp;
+
+(** The type and the bytes of the extension at `path`. A timestamp is a WrongType here. Both change only on Ok. *)
+PROCEDURE GetExtension*(v: Value; path: STRING; VAR type: INTEGER; VAR data: BYTES): INTEGER;
+VAR found: Value; item: I.Item; status, contents: INTEGER;
+BEGIN
+  status := GetItem(v, path, Extension, found, item, contents);
+  IF status = Ok THEN type := item.type; data := Slice(found.data, contents, item.arg) END
+RETURN status
+END GetExtension;
+
+(** The bytes of the value at `path`, of any kind, exactly as they came. Check a signature or a hash with these, not with those of `Format`,
+    which can be other bytes for the same value. `value` changes only on Ok. *)
+PROCEDURE GetSource*(v: Value; path: STRING; VAR value: BYTES): INTEGER;
+VAR found: Value; status: INTEGER;
+BEGIN status := Get(v, path, found); IF status = Ok THEN value := SourceOf(found, found.node) END
+RETURN status
+END GetSource;
+
+(* ---- With a default: for every status but Ok ---- *)
+
+(** The integer at `path`, or `default` for every status but Ok: also if the value has another kind or is too large, or if the path is not
+    written correctly. `GetInt` tells the difference. *)
+PROCEDURE IntOr*(v: Value; path: STRING; default: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN IF GetInt(v, path, value) # Ok THEN value := default END
+RETURN value
+END IntOr;
+
+(** The float at `path`, or `default` for every status but Ok: also if the value is an integer. `NumberOr` takes both. *)
+PROCEDURE RealOr*(v: Value; path: STRING; default: REAL): REAL;
+VAR value: REAL;
+BEGIN IF GetReal(v, path, value) # Ok THEN value := default END
+RETURN value
+END RealOr;
+
+(** The float or integer at `path`, or `default` for every status but Ok: also for an integer that a REAL cannot hold exactly. Many senders
+    write 1.0 as the integer 1, so this is the one for a measurement. *)
+PROCEDURE NumberOr*(v: Value; path: STRING; default: REAL): REAL;
+VAR value: REAL;
+BEGIN IF GetNumber(v, path, value) # Ok THEN value := default END
+RETURN value
+END NumberOr;
+
+(** The boolean at `path`, or `default` for every status but Ok. *)
+PROCEDURE BoolOr*(v: Value; path: STRING; default: BOOLEAN): BOOLEAN;
+VAR value: BOOLEAN;
+BEGIN IF GetBool(v, path, value) # Ok THEN value := default END
+RETURN value
+END BoolOr;
+
+(** The text at `path`, or `default` for every status but Ok. *)
+PROCEDURE TextOr*(v: Value; path, default: STRING): STRING;
+VAR value: STRING;
+BEGIN IF GetText(v, path, value) # Ok THEN value := default END
+RETURN value
+END TextOr;
+
+(** The bytes of `v`, with every number and length in its shortest form. The keys keep their order, and a NaN its bits. Empty for None. After
+    `Parse` they can be other bytes than came in; `GetSource` gives those. *)
+PROCEDURE Format*(v: Value): BYTES;
+VAR s: BYTES;
+BEGIN IF v.kind # None THEN s := Shortest(v, FALSE) END
+RETURN s
+END Format;
+END MsgPack.Document.

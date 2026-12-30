@@ -1,0 +1,313 @@
+(* Internal: not for programs. It may change in any version. *)
+MODULE MsgPack.Internal;
+(* The bytes of the MessagePack specification: one head at a time, in both directions, and the check
+   that a text is UTF-8 while it comes in pieces. MsgPack and MsgPack.Document both use it, so what
+   a byte means is decided here and nowhere else.
+
+   A head is everything of an item except the contents of a text, a byte string, an extension, an
+   array or a map. A timestamp has no contents: its data belongs to the head. *)
+IMPORT Bytes, UTF8 := Text.UTF8;
+
+CONST
+  (* MsgPack and MsgPack.Document give these names to the user. The numbers from 1 to 13 are those of CBOR. *)
+  Map* = 1; Array* = 2; String* = 3; Float* = 5; Boolean* = 6; Null* = 7; ByteString* = 8;
+  Unsigned* = 12; Negative* = 13; Extension* = 15; Timestamp* = 16;
+
+  MaxHead* = 18;             (* a 96-bit timestamp with a length of four bytes: 1 + 4 + 1 + 12 *)   (* LIMITS.md#fixed-by-the-standard *)
+  MaxSize* = 4294967295;     (* the largest length or count *)   (* LIMITS.md#fixed-by-the-standard *)
+  MaxNanos* = 999999999;     (* LIMITS.md#fixed-by-the-standard *)
+  TimeType* = -1;            (* the extension type of timestamps *)
+  FirstType* = -128; LastType* = 127;   (* LIMITS.md#fixed-by-the-standard *)
+
+  TwoTo23 = 800000H; TwoTo29 = 20000000H; TwoTo32 = 100000000H; TwoTo34 = 400000000H; TwoTo52 = 10000000000000H;   (* LIMITS.md#fixed-by-the-standard *)
+
+TYPE
+  Head* = ARRAY MaxHead OF BYTE;
+
+  (* arg depends on the kind, and is 64 bits without a sign:
+       Unsigned                        the value
+       Negative                        n, for the value -1 - n
+       Boolean                         1 for true
+       Float                           the bits of the binary64
+       String, ByteString, Extension   how many bytes of contents follow
+       Array, Map                      how many items, or pairs, follow *)
+  Item* = RECORD
+    kind*, arg*: INTEGER;
+    type*: INTEGER;               (* Extension *)
+    seconds*, nanos*: INTEGER     (* Timestamp *)
+  END;
+
+  (* The start of a character whose other bytes have not come. *)
+  TextState* = RECORD carry: ARRAY 4 OF BYTE; held: INTEGER END;   (* LIMITS.md#fixed-by-the-standard *)
+
+PROCEDURE HasContents*(kind: INTEGER): BOOLEAN;
+RETURN (kind = String) OR (kind = ByteString) OR (kind = Extension)
+END HasContents;
+
+(* ---- Reading ---- *)
+
+(* Bytes of the number that follows the marker: a value, a length or a count. *)
+PROCEDURE Width(marker: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  CASE marker OF
+    0C4H, 0C7H, 0CCH, 0D0H, 0D9H: n := 1
+  | 0C5H, 0C8H, 0CDH, 0D1H, 0DAH, 0DCH, 0DEH: n := 2
+  | 0C6H, 0C9H, 0CAH, 0CEH, 0D2H, 0DBH, 0DDH, 0DFH: n := 4
+  | 0CBH, 0CFH, 0D3H: n := 8
+  ELSE n := 0
+  END
+RETURN n
+END Width;
+
+PROCEDURE Number(head: ARRAY OF BYTE; start, count: INTEGER): INTEGER;
+VAR i, n: INTEGER;
+BEGIN
+  n := 0; FOR i := start TO start + count - 1 DO n := LSL(n, 8) + head[i] END
+RETURN n
+END Number;
+
+PROCEDURE Signed(n, bytes: INTEGER): INTEGER;
+RETURN ASR(LSL(n, 64 - 8 * bytes), 64 - 8 * bytes)
+END Signed;
+
+PROCEDURE IsExtension(marker: INTEGER): BOOLEAN;
+RETURN (marker >= 0C7H) & (marker <= 0C9H) OR (marker >= 0D4H) & (marker <= 0D8H)
+END IsExtension;
+
+(* The data length of an extension whose length field is complete. *)
+PROCEDURE DataSize(head: ARRAY OF BYTE): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF head[0] >= 0D4H THEN n := LSL(1, head[0] - 0D4H) ELSE n := Number(head, 1, Width(head[0])) END
+RETURN n
+END DataSize;
+
+(* The length of the head, as far as its first used >= 1 bytes tell. The head is complete when the
+   result is used, and the result is never more than MaxHead. *)
+PROCEDURE HeadSize*(head: ARRAY OF BYTE; used: INTEGER): INTEGER;
+VAR n, data: INTEGER;
+BEGIN
+  n := 1 + Width(head[0]);
+  IF IsExtension(head[0]) THEN
+    INC(n);
+    IF (used >= n) & (head[n - 1] = 255) THEN
+      data := DataSize(head);
+      IF (data = 4) OR (data = 8) OR (data = 12) THEN n := n + data END
+    END
+  END
+RETURN n
+END HeadSize;
+
+(* The bits of the binary64 with the value of a binary32. Exact, also for the payload of a NaN. *)
+PROCEDURE Widen(bits: INTEGER): INTEGER;
+VAR sign, exponent, fraction: INTEGER;
+BEGIN
+  sign := bits DIV 80000000H; exponent := bits DIV TwoTo23 MOD 256; fraction := bits MOD TwoTo23;
+  IF exponent = 255 THEN exponent := 2047
+  ELSIF exponent > 0 THEN exponent := exponent + 896
+  ELSIF fraction > 0 THEN
+    exponent := 897;
+    WHILE fraction < TwoTo23 DO fraction := 2 * fraction; DEC(exponent) END;
+    fraction := fraction - TwoTo23
+  END
+RETURN LSL(sign, 63) + (exponent * TwoTo52 + fraction * TwoTo29)
+END Widen;
+
+PROCEDURE SetInt*(VAR item: Item; x: INTEGER);
+BEGIN IF x < 0 THEN item.kind := Negative; item.arg := -1 - x ELSE item.kind := Unsigned; item.arg := x END
+END SetInt;
+
+(* The item that a complete head describes. FALSE if the specification has no such head: the byte
+   C1, or a timestamp of another length than 4, 8 or 12, or with more than MaxNanos. *)
+PROCEDURE Decode*(head: ARRAY OF BYTE; VAR item: Item): BOOLEAN;
+VAR e: Item; m, n, width: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE; m := head[0]; width := Width(m);
+  IF IsExtension(m) THEN
+    e.kind := Extension; e.arg := DataSize(head); e.type := Signed(head[1 + width], 1);
+    IF e.type = TimeType THEN
+      e.kind := Timestamp; n := 2 + width;
+      IF e.arg = 4 THEN e.seconds := Number(head, n, 4)
+      ELSIF e.arg = 8 THEN e.nanos := Number(head, n, 4) DIV 4; e.seconds := Number(head, n, 8) MOD TwoTo34
+      ELSIF e.arg = 12 THEN e.nanos := Number(head, n, 4); e.seconds := Number(head, n + 4, 8)
+      ELSE ok := FALSE
+      END;
+      ok := ok & (e.nanos <= MaxNanos); e.type := 0; e.arg := 0
+    END
+  ELSE
+    n := Number(head, 1, width);
+    CASE m OF
+      0 .. 7FH: e.kind := Unsigned; e.arg := m
+    | 80H .. 8FH: e.kind := Map; e.arg := m - 80H
+    | 90H .. 9FH: e.kind := Array; e.arg := m - 90H
+    | 0A0H .. 0BFH: e.kind := String; e.arg := m - 0A0H
+    | 0C0H: e.kind := Null
+    | 0C2H, 0C3H: e.kind := Boolean; e.arg := m - 0C2H
+    | 0C4H .. 0C6H: e.kind := ByteString; e.arg := n
+    | 0CAH: e.kind := Float; e.arg := Widen(n)
+    | 0CBH: e.kind := Float; e.arg := n
+    | 0CCH .. 0CFH: e.kind := Unsigned; e.arg := n
+    | 0D0H .. 0D3H: SetInt(e, Signed(n, width))
+    | 0D9H .. 0DBH: e.kind := String; e.arg := n
+    | 0DCH, 0DDH: e.kind := Array; e.arg := n
+    | 0DEH, 0DFH: e.kind := Map; e.arg := n
+    | 0E0H .. 0FFH: SetInt(e, m - 256)
+    ELSE ok := FALSE
+    END
+  END;
+  IF ok THEN item := e END
+RETURN ok
+END Decode;
+
+(* ---- Writing: always the shortest form ---- *)
+
+PROCEDURE Put(VAR head: Head; VAR used: INTEGER; marker, width, value: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  head[0] := marker; used := 1 + width;
+  FOR i := width TO 1 BY -1 DO head[i] := value MOD 256; value := ASR(value, 8) END
+END Put;
+
+PROCEDURE PutUnsigned(x: INTEGER; VAR head: Head; VAR used: INTEGER);
+BEGIN
+  IF (x < 0) OR (x >= TwoTo32) THEN Put(head, used, 0CFH, 8, x)       (* below 0 it is 2^63 or more *)
+  ELSIF x < 128 THEN Put(head, used, x, 0, 0)
+  ELSIF x < 256 THEN Put(head, used, 0CCH, 1, x)
+  ELSIF x < 65536 THEN Put(head, used, 0CDH, 2, x)
+  ELSE Put(head, used, 0CEH, 4, x)
+  END
+END PutUnsigned;
+
+(* The number -1 - n. *)
+PROCEDURE PutNegative(n: INTEGER; VAR head: Head; VAR used: INTEGER);
+VAR x: INTEGER;
+BEGIN
+  x := -1 - n;
+  IF n < 32 THEN Put(head, used, x MOD 256, 0, 0)
+  ELSIF n < 128 THEN Put(head, used, 0D0H, 1, x)
+  ELSIF n < 32768 THEN Put(head, used, 0D1H, 2, x)
+  ELSIF n < 80000000H THEN Put(head, used, 0D2H, 4, x)
+  ELSE Put(head, used, 0D3H, 8, x)
+  END
+END PutNegative;
+
+(* The binary32 with the same value. FALSE if there is none. *)
+PROCEDURE Narrow(bits: INTEGER; VAR short: INTEGER): BOOLEAN;
+VAR sign, exponent, fraction, unit: INTEGER; exact: BOOLEAN;
+BEGIN
+  sign := ORD(bits < 0); exponent := ASR(bits, 52) MOD 2048; fraction := bits MOD TwoTo52;
+  unit := TwoTo29;
+  IF exponent = 2047 THEN exponent := 255
+  ELSIF (exponent = 0) & (fraction = 0) THEN exponent := 0
+  ELSIF (exponent >= 897) & (exponent <= 1150) THEN exponent := exponent - 896   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF (exponent >= 874) & (exponent <= 896) THEN       (* a binary32 below the normal ones *)   (* LIMITS.md#fixed-by-the-standard *)
+    fraction := fraction + TwoTo52; unit := LSL(TwoTo29, 897 - exponent); exponent := 0
+  ELSE unit := 0
+  END;
+  exact := unit # 0;
+  IF exact THEN exact := fraction MOD unit = 0 END;
+  IF exact THEN short := sign * 80000000H + exponent * TwoTo23 + fraction DIV unit END
+RETURN exact
+END Narrow;
+
+PROCEDURE PutFloat(bits: INTEGER; VAR head: Head; VAR used: INTEGER);
+VAR short: INTEGER;
+BEGIN IF Narrow(bits, short) THEN Put(head, used, 0CAH, 4, short) ELSE Put(head, used, 0CBH, 8, bits) END
+END PutFloat;
+
+PROCEDURE PutSize(kind, size: INTEGER; VAR head: Head; VAR used: INTEGER);
+
+  (* one and two: the markers with a length of one and of two bytes. The one after two has four.
+     one is 0 if there is no such marker. *)
+  PROCEDURE Pick(fixed, most, one, two: INTEGER);
+  BEGIN
+    IF size <= most THEN Put(head, used, fixed + size, 0, 0)
+    ELSIF (size < 256) & (one # 0) THEN Put(head, used, one, 1, size)
+    ELSIF size < 65536 THEN Put(head, used, two, 2, size)
+    ELSE Put(head, used, two + 1, 4, size)
+    END
+  END Pick;
+
+BEGIN
+  CASE kind OF
+    String: Pick(0A0H, 31, 0D9H, 0DAH)   (* LIMITS.md#fixed-by-the-standard *)
+  | ByteString: Pick(0, -1, 0C4H, 0C5H)
+  | Array: Pick(90H, 15, 0, 0DCH)   (* LIMITS.md#fixed-by-the-standard *)
+  | Map: Pick(80H, 15, 0, 0DEH)   (* LIMITS.md#fixed-by-the-standard *)
+  END
+END PutSize;
+
+PROCEDURE PutExtension(type, size: INTEGER; VAR head: Head; VAR used: INTEGER);
+BEGIN
+  CASE size OF
+    1: Put(head, used, 0D4H, 0, 0)
+  | 2: Put(head, used, 0D5H, 0, 0)
+  | 4: Put(head, used, 0D6H, 0, 0)
+  | 8: Put(head, used, 0D7H, 0, 0)
+  | 16: Put(head, used, 0D8H, 0, 0)
+  ELSE
+    IF size < 256 THEN Put(head, used, 0C7H, 1, size)
+    ELSIF size < 65536 THEN Put(head, used, 0C8H, 2, size)
+    ELSE Put(head, used, 0C9H, 4, size)
+    END
+  END;
+  head[used] := type MOD 256; INC(used)
+END PutExtension;
+
+PROCEDURE PutTimestamp(seconds, nanos: INTEGER; VAR head: Head; VAR used: INTEGER);
+
+  PROCEDURE Field(width, value: INTEGER);
+  VAR i: INTEGER;
+  BEGIN
+    FOR i := used + width - 1 TO used BY -1 DO head[i] := value MOD 256; value := ASR(value, 8) END; INC(used, width)
+  END Field;
+
+BEGIN
+  used := 0;
+  IF (seconds < 0) OR (seconds >= TwoTo34) THEN Field(1, 0C7H); Field(1, 12); Field(1, TimeType); Field(4, nanos); Field(8, seconds)
+  ELSIF (nanos > 0) OR (seconds >= TwoTo32) THEN Field(1, 0D7H); Field(1, TimeType); Field(8, LSL(nanos, 34) + seconds)
+  ELSE Field(1, 0D6H); Field(1, TimeType); Field(4, seconds)
+  END
+END PutTimestamp;
+
+(* The head of an item in its shortest form. A size is in 0 .. MaxSize, and type and nanos are in their ranges. *)
+PROCEDURE PutItem*(item: Item; VAR head: Head; VAR used: INTEGER);
+BEGIN
+  CASE item.kind OF
+    Null: Put(head, used, 0C0H, 0, 0)
+  | Boolean: Put(head, used, 0C2H + item.arg, 0, 0)
+  | Unsigned: PutUnsigned(item.arg, head, used)
+  | Negative: PutNegative(item.arg, head, used)
+  | Float: PutFloat(item.arg, head, used)
+  | String, ByteString, Array, Map: PutSize(item.kind, item.arg, head, used)
+  | Timestamp: PutTimestamp(item.seconds, item.nanos, head, used)
+  | Extension: PutExtension(item.type, item.arg, head, used)
+  END
+END PutItem;
+
+(* ---- Texts ---- *)
+
+(* Take the next piece of a text. last says that the text ends with it. FALSE if this is not UTF-8.
+   Then at is where the bad sequence starts, counted from the start of the piece. It is below 0 if
+   that was in an earlier piece. *)
+PROCEDURE Feed*(VAR s: TextState; src: ARRAY OF BYTE; piece: Bytes.Range; last: BOOLEAN; VAR at: INTEGER): BOOLEAN;
+VAR rest, held: Bytes.Range; scalar, status, i: INTEGER; good: BOOLEAN;
+BEGIN
+  rest := piece; status := UTF8.Ok;
+  WHILE (s.held > 0) & (rest.count > 0) & (status = UTF8.Ok) DO
+    s.carry[s.held] := src[rest.start]; INC(s.held); INC(rest.start); DEC(rest.count);
+    held.start := 0; held.count := s.held;
+    status := UTF8.Next(s.carry, held, scalar);
+    IF status = UTF8.Ok THEN s.held := 0 ELSIF status = UTF8.NeedMore THEN status := UTF8.Ok END
+  END;
+  WHILE (rest.count > 0) & (status = UTF8.Ok) DO status := UTF8.Next(src, rest, scalar) END;
+  IF status = UTF8.NeedMore THEN                  (* at most three bytes are left *)
+    FOR i := 0 TO rest.count - 1 DO s.carry[i] := src[rest.start + i] END;
+    s.held := rest.count; INC(rest.start, rest.count); status := UTF8.Ok
+  END;
+  good := (status = UTF8.Ok) & ~(last & (s.held > 0));
+  IF ~good THEN at := rest.start - piece.start - s.held END
+RETURN good
+END Feed;
+END MsgPack.Internal.

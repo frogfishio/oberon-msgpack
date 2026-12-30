@@ -1,0 +1,100 @@
+MODULE Dump;
+(* A line that shows a message, as Dump in tests/oracle/src/Codec.ob writes it, and the reading of the
+   lines in Cases. *)
+IMPORT SYSTEM, Cases, M := MsgPack, U := Bits.U64;
+
+TYPE
+  Line* = RECORD text*: ARRAY 8192 OF BYTE; used*: INTEGER; map: ARRAY 300 OF BOOLEAN; depth: INTEGER END;
+  Case* = RECORD
+    data*, shortest*: ARRAY 1024 OF BYTE; size*, short*: INTEGER;
+    dump*: Line;
+    status*, at*: INTEGER;               (* of the event reader *)
+    status2*, at2*: INTEGER              (* of the whole-value calls *)
+  END;
+
+PROCEDURE Put*(VAR l: Line; b: INTEGER);
+BEGIN l.text[l.used] := b; INC(l.used)
+END Put;
+
+PROCEDURE Hex*(VAR l: Line; x, digits: INTEGER);
+VAR d, i: INTEGER;
+BEGIN
+  FOR i := digits - 1 TO 0 BY -1 DO
+    d := ASR(x, 4 * i) MOD 16; IF d < 10 THEN Put(l, 48 + d) ELSE Put(l, 87 + d) END
+  END
+END Hex;
+
+PROCEDURE Same*(a, b: Line): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := a.used = b.used; i := 0;
+  WHILE same & (i < a.used) DO same := a.text[i] = b.text[i]; INC(i) END
+RETURN same
+END Same;
+
+PROCEDURE Event*(VAR l: Line; src: ARRAY OF BYTE; e: M.Event);
+VAR i, x: INTEGER; map: BOOLEAN; word: UINT64; real: REAL; truth: BOOLEAN;
+BEGIN
+  IF e.key & (e.before = 0) THEN Put(l, ORD("k")) END;
+  CASE e.kind OF
+    M.Null: Put(l, ORD("n"))
+  | M.Boolean: ASSERT(M.AsBool(e, truth)); IF truth THEN Put(l, ORD("T")) ELSE Put(l, ORD("F")) END
+  | M.Unsigned, M.Negative:
+      IF M.AsInt(e, x) THEN Put(l, ORD("i")); Hex(l, x, 16)
+      ELSE ASSERT(M.AsUInt64(e, word)); Put(l, ORD("u")); Hex(l, U.ToWord(word), 16)
+      END
+  | M.Float: ASSERT(M.AsReal(e, real)); Put(l, ORD("r")); Hex(l, U.ToWord(SYSTEM.VAL(UINT64, real)), 16)
+  | M.Timestamp: Put(l, ORD("t")); Hex(l, e.seconds, 16); Hex(l, e.nanos, 16)
+  | M.Array, M.Map:
+      map := e.kind = M.Map; l.map[l.depth] := map; INC(l.depth); IF map THEN Put(l, ORD("{")) ELSE Put(l, ORD("[")) END
+  | M.String, M.ByteString, M.Extension:
+      IF e.before = 0 THEN
+        IF e.kind = M.String THEN Put(l, ORD("s")) ELSIF e.kind = M.ByteString THEN Put(l, ORD("y"))
+        ELSE Put(l, ORD("x")); Hex(l, e.type, 2)
+        END
+      END;
+      FOR i := e.payload.start TO e.payload.start + e.payload.count - 1 DO Hex(l, src[i], 2) END;
+      IF e.last THEN Put(l, ORD(".")) END
+  END;
+  FOR i := 1 TO e.closed DO DEC(l.depth); IF l.map[l.depth] THEN Put(l, ORD("}")) ELSE Put(l, ORD("]")) END END
+END Event;
+
+PROCEDURE Digit(c: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN IF c < 58 THEN n := c - 48 ELSE n := c - 87 END
+RETURN n
+END Digit;
+
+PROCEDURE Bytes(VAR at: INTEGER; VAR dst: ARRAY OF BYTE; VAR n: INTEGER);
+BEGIN
+  n := 0;
+  IF Cases.All[at] = ORD("-") THEN INC(at)
+  ELSE
+    WHILE Cases.All[at] # ORD(" ") DO
+      dst[n] := 16 * Digit(Cases.All[at]) + Digit(Cases.All[at + 1]); INC(n); INC(at, 2)
+    END
+  END;
+  INC(at)
+END Bytes;
+
+PROCEDURE Number(VAR at, x: INTEGER);
+VAR negative: BOOLEAN;
+BEGIN
+  negative := Cases.All[at] = ORD("-"); IF negative THEN INC(at) END; x := 0;
+  WHILE (Cases.All[at] >= 48) & (Cases.All[at] <= 57) DO x := 10 * x + Cases.All[at] - 48; INC(at) END;
+  IF negative THEN x := -x END; INC(at)
+END Number;
+
+(* Read the line that starts at at, and move at to the next one. *)
+PROCEDURE Next*(VAR at: INTEGER; VAR c: Case);
+BEGIN
+  Bytes(at, c.data, c.size);
+  IF Cases.All[at] = ORD("=") THEN c.short := -1; INC(at, 2) ELSE Bytes(at, c.shortest, c.short) END;
+  c.dump.used := 0; c.dump.depth := 0;
+  IF Cases.All[at] = ORD("-") THEN INC(at)
+  ELSE WHILE Cases.All[at] # ORD(" ") DO Put(c.dump, Cases.All[at]); INC(at) END
+  END;
+  INC(at);
+  Number(at, c.status); Number(at, c.at); Number(at, c.status2); Number(at, c.at2)
+END Next;
+END Dump.

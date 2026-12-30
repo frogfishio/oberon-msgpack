@@ -1,0 +1,389 @@
+MODULE MsgPack.Document;
+(* Building a document.
+   How many items an array or a map has stands in front of them, and the Builder knows it only at the end. So it writes the items without
+   any head of an array or map, and marks where one begins and, at its end, how many items it has. Finish joins the two.
+   Whether the calls fit together is known at each call, so the first mistake is kept with its number. *)
+IMPORT C := MsgPack, I := MsgPack.Internal, U := Bits.U64, SYSTEM;
+
+CONST
+  Levels = 256; Half = 128;                  (* Open arrays and maps in the record, and how many go to older at once. *)   (* LIMITS.md#levels-of-a-builder *)
+  Word = 8;                                  (* Bytes of an INTEGER. *)   (* LIMITS.md#fixed-by-the-standard *)
+  (* What may come next. *)
+  AtRoot = 0; AtEnd = 1; AtItem = 2; AtKey = 3; AtValue = 4;
+  (* A mark is 4 * where an array or a map begins, or 4 * the number of its items or pairs where it ends, and one of these. *)
+  ArrayMark = 0; MapMark = 1; EndMark = 2;
+
+TYPE
+  (** What builds a document, call by call. A new Builder is ready to use, and nothing has to be closed. It is a plain value: a copy goes
+      on by itself.
+
+      In a map use `PutInt`, `PutText` and so on for a text key and its value, or `AddKey` or `AddLabel` and then one value. In an array
+      use `AddInt`, `AddText` and so on. `BeginMap` and `EndMap` stand around a map, `BeginArray` and `EndArray` around an array. Nobody has to
+      know before how many items follow.
+
+      These calls give no status. The Builder keeps the first mistake and ignores every call after it. `Finish` names it, with the
+      number of the call. There is no limit on size or depth but the memory. As with every STRING, the program stops if there is none. *)
+  Builder* = RECORD
+    body: Buffer;                            (* All of it, without the heads of arrays and maps. *)
+    marks: BYTES; tail: ARRAY 512 OF BYTE; used: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+    next: INTEGER;                           (* What may come next. *)
+    level, below: INTEGER;                   (* So many are open, and so many of them are in older. *)
+    open: ARRAY Levels OF INTEGER;           (* The others: 2 * how many items or pairs there are so far, and 1 more for a map. *)
+    older: BYTES;
+    calls, failed, reason, call: INTEGER     (* How many calls there were, and the first mistake: its status, what is wrong, and which call it was. *)
+  END;
+
+(* ---- What is open ---- *)
+
+PROCEDURE PutWord(VAR block: ARRAY OF BYTE; at, x: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := at TO at + Word - 1 DO block[i] := x MOD 256; x := ASR(x, 8) END
+END PutWord;
+
+PROCEDURE Mark(VAR b: Builder; number, mark: INTEGER);
+BEGIN
+  IF b.used = LEN(b.tail) THEN b.marks := Take(b.marks) + BYTES(b.tail); b.used := 0 END;
+  PutWord(b.tail, b.used, 4 * number + mark); INC(b.used, Word)
+END Mark;
+
+PROCEDURE Open(VAR b: Builder; map: BOOLEAN);
+VAR i: INTEGER; part: ARRAY Half * Word OF BYTE;
+BEGIN
+  IF b.level - b.below = Levels THEN
+    FOR i := 0 TO Half - 1 DO PutWord(part, Word * i, b.open[i]); b.open[i] := b.open[Half + i] END;
+    IF LEN(b.older) > Word * b.below THEN b.older := Slice(b.older, 0, Word * b.below) END;
+    b.older := Take(b.older) + BYTES(part); INC(b.below, Half)
+  END;
+  b.open[b.level - b.below] := ORD(map); INC(b.level); Mark(b, Size(b.body), ORD(map))
+END Open;
+
+(* The innermost one that is open. *)
+PROCEDURE Top(b: Builder): INTEGER;
+VAR x: INTEGER;
+BEGIN x := 0; IF b.level > 0 THEN x := b.open[b.level - b.below - 1] END
+RETURN x
+END Top;
+
+PROCEDURE Shut(VAR b: Builder);
+VAR i: INTEGER;
+BEGIN
+  Mark(b, Top(b) DIV 2, EndMark); DEC(b.level);
+  IF (b.level = b.below) & (b.below > 0) THEN
+    DEC(b.below, Half); FOR i := 0 TO Half - 1 DO b.open[i] := FrozenEntry(b.older, Word, b.below + i) END
+  END
+END Shut;
+
+(* ---- Whether the calls fit together ---- *)
+
+PROCEDURE Mistake(VAR b: Builder; code, reason: INTEGER);
+BEGIN IF b.failed = Ok THEN b.failed := code; b.reason := reason; b.call := b.calls END
+END Mistake;
+
+(* A value may come here. *)
+PROCEDURE Fits(VAR b: Builder): BOOLEAN;
+BEGIN
+  IF b.next = AtKey THEN Mistake(b, InvalidState, WantsKey) ELSIF b.next = AtEnd THEN Mistake(b, InvalidState, IsWhole) END
+RETURN b.failed = Ok
+END Fits;
+
+(* One more value, or array or map, is there. It counts in what is around it. *)
+PROCEDURE Counted(VAR b: Builder);
+BEGIN
+  IF b.level > 0 THEN INC(b.open[b.level - b.below - 1], 2) END;
+  IF b.next = AtRoot THEN b.next := AtEnd ELSIF b.next = AtValue THEN b.next := AtKey END
+END Counted;
+
+(* A key without a value may not be followed by what is not a value. *)
+PROCEDURE Lacks(VAR b: Builder): BOOLEAN;
+BEGIN IF b.next = AtValue THEN Mistake(b, InvalidState, KeyAlone) END
+RETURN b.failed # Ok
+END Lacks;
+
+PROCEDURE KeyFits(VAR b: Builder): BOOLEAN;
+BEGIN
+  IF ~Lacks(b) THEN IF b.next = AtEnd THEN Mistake(b, InvalidState, IsWhole) ELSIF b.next # AtKey THEN Mistake(b, InvalidState, NoMap) END END
+RETURN b.failed = Ok
+END KeyFits;
+
+PROCEDURE BeginOne(VAR b: Builder; map: BOOLEAN);
+BEGIN INC(b.calls); IF Fits(b) THEN Counted(b); Open(b, map); IF map THEN b.next := AtKey ELSE b.next := AtItem END END
+END BeginOne;
+
+PROCEDURE EndOne(VAR b: Builder; map: BOOLEAN);
+BEGIN
+  INC(b.calls);
+  IF (b.level = 0) OR (ODD(Top(b)) # map) THEN IF map THEN Mistake(b, InvalidState, NoOpenMap) ELSE Mistake(b, InvalidState, NoOpenArray) END END;
+  IF ~Lacks(b) THEN
+    IF Top(b) DIV 2 > I.MaxSize THEN Mistake(b, InvalidValue, TooLong)
+    ELSE Shut(b); IF b.level = 0 THEN b.next := AtEnd ELSIF ODD(Top(b)) THEN b.next := AtKey ELSE b.next := AtItem END
+    END
+  END
+END EndOne;
+
+(* ---- Single values ---- *)
+
+(* Append a value. The result is Ok, or why there is no such value. Then nothing is appended.
+   Integer: x. Timestamp: x seconds and y nanoseconds. Extension: the type x. Otherwise x is the arg of the item. *)
+PROCEDURE EmitPlain(VAR out: Buffer; kind, x, y: INTEGER; contents: BYTES): INTEGER;
+VAR item: I.Item; reason: INTEGER;
+BEGIN
+  reason := Ok; item.kind := kind;
+  CASE kind OF
+    Integer: I.SetInt(item, x)
+  | Timestamp: item.seconds := x; item.nanos := y; IF (y < 0) OR (y > I.MaxNanos) THEN reason := BadNanos END
+  | Extension: item.type := x; IF (x < I.FirstType) OR (x > I.LastType) OR (x = I.TimeType) THEN reason := BadType END
+  ELSE item.arg := x
+  END;
+  IF I.HasContents(kind) THEN item.arg := LEN(contents); IF item.arg > I.MaxSize THEN reason := TooLong END END;
+  IF reason = Ok THEN EmitItem(out, item); EmitPart(out, contents, 0, LEN(contents)) END
+RETURN reason
+END EmitPlain;
+
+(* Append a key or a value that is allowed here. *)
+PROCEDURE Plain(VAR b: Builder; kind, x, y: INTEGER; contents: BYTES): BOOLEAN;
+VAR reason: INTEGER;
+BEGIN reason := EmitPlain(b.body, kind, x, y, contents); IF reason # Ok THEN Mistake(b, InvalidValue, reason) END
+RETURN reason = Ok
+END Plain;
+
+(* The same without counting the call. *)
+PROCEDURE Item1(VAR b: Builder; kind, x, y: INTEGER; contents: BYTES);
+BEGIN IF Fits(b) THEN IF Plain(b, kind, x, y, contents) THEN Counted(b) END END
+END Item1;
+
+PROCEDURE Scalar(VAR b: Builder; kind, x, y: INTEGER);
+VAR none: BYTES;
+BEGIN Item1(b, kind, x, y, none)
+END Scalar;
+
+PROCEDURE Value1(VAR b: Builder; v: Value);
+VAR s: BYTES;
+BEGIN
+  IF v.kind = None THEN Mistake(b, InvalidState, IsNone) END;
+  IF Fits(b) THEN s := SourceOf(v, v.node); EmitPart(b.body, s, 0, LEN(s)); Counted(b) END
+END Value1;
+
+PROCEDURE Key1(VAR b: Builder; kind, x, y: INTEGER; contents: BYTES);
+BEGIN INC(b.calls); IF KeyFits(b) THEN IF Plain(b, kind, x, y, contents) THEN b.next := AtValue END END
+END Key1;
+
+PROCEDURE TextKey(VAR b: Builder; key: STRING);
+BEGIN Key1(b, String, 0, 0, Encoded(key))
+END TextKey;
+
+(* ---- The calls ---- *)
+
+(** Forget everything and start again. A new Builder does not need it. *)
+PROCEDURE Reset*(VAR b: Builder);
+VAR blank: Builder;
+BEGIN b := blank
+END Reset;
+
+(** Begin an array. What you add until `EndArray` goes into it. *)
+PROCEDURE BeginArray*(VAR b: Builder);
+BEGIN BeginOne(b, FALSE)
+END BeginArray;
+
+(** End the array that began last. *)
+PROCEDURE EndArray*(VAR b: Builder);
+BEGIN EndOne(b, FALSE)
+END EndArray;
+
+(** Begin a map. Until `EndMap`, each value needs a key before it. The keys stay in the order of your calls. A key that is there twice is
+    found by `Finish`. *)
+PROCEDURE BeginMap*(VAR b: Builder);
+BEGIN BeginOne(b, TRUE)
+END BeginMap;
+
+(** End the map that began last. *)
+PROCEDURE EndMap*(VAR b: Builder);
+BEGIN EndOne(b, TRUE)
+END EndMap;
+
+(** A text key in a map. The next value belongs to it. Two keys without a value between them are a mistake, and so is a value in a map
+    without a key: the Builder does not guess, and ignores the AddKey that follows. *)
+PROCEDURE AddKey*(VAR b: Builder; key: STRING);
+BEGIN TextKey(b, key)
+END AddKey;
+
+(** An integer key in a map: AddLabel(b, 3) is the key that a path has as {3}. The next value belongs to it. *)
+PROCEDURE AddLabel*(VAR b: Builder; key: INTEGER);
+VAR none: BYTES;
+BEGIN Key1(b, Integer, key, 0, none)
+END AddLabel;
+
+(** A key of any kind in a map, from a value of a document. The next value belongs to it. *)
+PROCEDURE AddKeyValue*(VAR b: Builder; key: Value);
+VAR s: BYTES;
+BEGIN
+  INC(b.calls); IF key.kind = None THEN Mistake(b, InvalidState, IsNone) END;
+  IF KeyFits(b) THEN s := SourceOf(key, key.node); EmitPart(b.body, s, 0, LEN(s)); b.next := AtValue END
+END AddKeyValue;
+
+(** An integer, in an array, after a key, or as the whole document. *)
+PROCEDURE AddInt*(VAR b: Builder; x: INTEGER);
+BEGIN INC(b.calls); Scalar(b, Integer, x, 0)
+END AddInt;
+
+(** An integer from 0 to 18446744073709551615. *)
+PROCEDURE AddUInt64*(VAR b: Builder; x: UINT64);
+BEGIN INC(b.calls); Scalar(b, I.Unsigned, U.ToWord(x), 0)
+END AddUInt64;
+
+(** A float, bit for bit, also NaN and infinity: in 32 bits if they hold exactly the same value, and otherwise in 64. AddReal(b, 1.0) is the
+    float 1.0 and not the integer 1. *)
+PROCEDURE AddReal*(VAR b: Builder; x: REAL);
+BEGIN INC(b.calls); Scalar(b, Float, U.ToWord(SYSTEM.VAL(UINT64, x)), 0)
+END AddReal;
+
+(** True or false. *)
+PROCEDURE AddBool*(VAR b: Builder; x: BOOLEAN);
+BEGIN INC(b.calls); Scalar(b, Boolean, ORD(x), 0)
+END AddBool;
+
+(** A text. In a map, a key is `AddKey`. *)
+PROCEDURE AddText*(VAR b: Builder; x: STRING);
+BEGIN INC(b.calls); Item1(b, String, 0, 0, Encoded(x))
+END AddText;
+
+(** A byte string. *)
+PROCEDURE AddBytes*(VAR b: Builder; x: BYTES);
+BEGIN INC(b.calls); Item1(b, ByteString, 0, 0, x)
+END AddBytes;
+
+(** Null. *)
+PROCEDURE AddNull*(VAR b: Builder);
+BEGIN INC(b.calls); Scalar(b, Null, 0, 0)
+END AddNull;
+
+(** A moment: seconds since 1970, which can be below 0, and the nanoseconds after them. InvalidValue unless these are 0 to 999999999. *)
+PROCEDURE AddTimestamp*(VAR b: Builder; seconds, nanos: INTEGER);
+BEGIN INC(b.calls); Scalar(b, Timestamp, seconds, nanos)
+END AddTimestamp;
+
+(** An extension: a type and bytes. Your own types are 0 to 127. The specification keeps -128 to -2 for itself, and they are written too.
+    InvalidValue for every other type, also for -1: that is `AddTimestamp`. *)
+PROCEDURE AddExtension*(VAR b: Builder; type: INTEGER; data: BYTES);
+BEGIN INC(b.calls); Item1(b, Extension, type, 0, data)
+END AddExtension;
+
+(** A value of a document, with all that is in it, byte for byte as it is there. InvalidState for a Value that nothing was read into. *)
+PROCEDURE AddValue*(VAR b: Builder; v: Value);
+BEGIN INC(b.calls); Value1(b, v)
+END AddValue;
+
+(** A text key and an integer: one call for AddKey and AddInt. *)
+PROCEDURE PutInt*(VAR b: Builder; key: STRING; x: INTEGER);
+BEGIN TextKey(b, key); Scalar(b, Integer, x, 0)
+END PutInt;
+
+(** A text key and an integer from 0 to 18446744073709551615. *)
+PROCEDURE PutUInt64*(VAR b: Builder; key: STRING; x: UINT64);
+BEGIN TextKey(b, key); Scalar(b, I.Unsigned, U.ToWord(x), 0)
+END PutUInt64;
+
+(** A text key and a float. *)
+PROCEDURE PutReal*(VAR b: Builder; key: STRING; x: REAL);
+BEGIN TextKey(b, key); Scalar(b, Float, U.ToWord(SYSTEM.VAL(UINT64, x)), 0)
+END PutReal;
+
+(** A text key and true or false. *)
+PROCEDURE PutBool*(VAR b: Builder; key: STRING; x: BOOLEAN);
+BEGIN TextKey(b, key); Scalar(b, Boolean, ORD(x), 0)
+END PutBool;
+
+(** A text key and a text. *)
+PROCEDURE PutText*(VAR b: Builder; key, x: STRING);
+BEGIN TextKey(b, key); Item1(b, String, 0, 0, Encoded(x))
+END PutText;
+
+(** A text key and a byte string. *)
+PROCEDURE PutBytes*(VAR b: Builder; key: STRING; x: BYTES);
+BEGIN TextKey(b, key); Item1(b, ByteString, 0, 0, x)
+END PutBytes;
+
+(** A text key and null. *)
+PROCEDURE PutNull*(VAR b: Builder; key: STRING);
+BEGIN TextKey(b, key); Scalar(b, Null, 0, 0)
+END PutNull;
+
+(** A text key and a moment, as `AddTimestamp` has it. *)
+PROCEDURE PutTimestamp*(VAR b: Builder; key: STRING; seconds, nanos: INTEGER);
+BEGIN TextKey(b, key); Scalar(b, Timestamp, seconds, nanos)
+END PutTimestamp;
+
+(** A text key and an extension, as `AddExtension` has it. *)
+PROCEDURE PutExtension*(VAR b: Builder; key: STRING; type: INTEGER; data: BYTES);
+BEGIN TextKey(b, key); Item1(b, Extension, type, 0, data)
+END PutExtension;
+
+(** A text key and a value of a document, with all that is in it. *)
+PROCEDURE PutValue*(VAR b: Builder; key: STRING; v: Value);
+BEGIN TextKey(b, key); Value1(b, v)
+END PutValue;
+
+(* ---- The end ---- *)
+
+(* The message. What is still open gets one item more than it has, so that a reader finds the end of the input there. *)
+PROCEDURE Joined(VAR b: Builder): BYTES;
+VAR out: Buffer; body, marks, none: BYTES; heads: Table; ends: Stack; i, k, x, from, count: INTEGER;
+BEGIN
+  body := Written(b.body); marks := b.marks + Frozen(b.tail, b.used); StartTable(heads, Word);
+  (* backwards, because the number of items is known where an array or map ends *)
+  FOR i := LEN(marks) DIV Word - 1 TO 0 BY -1 DO
+    x := FrozenEntry(marks, Word, i);
+    IF x MOD 4 = EndMark THEN Push(ends, x DIV 4)
+    ELSE IF ends.top # NIL THEN Put(heads, Pop(ends)) ELSE Put(heads, Top(b) DIV 2 + 1); Shut(b) END
+    END
+  END;
+  from := 0; k := Entries(heads);
+  FOR i := 0 TO LEN(marks) DIV Word - 1 DO
+    x := FrozenEntry(marks, Word, i);
+    IF x MOD 4 # EndMark THEN
+      DEC(k); count := Entry(heads, k); IF count > I.MaxSize THEN count := I.MaxSize END;
+      EmitPart(out, body, from, x DIV 4 - from); from := x DIV 4;
+      IF x MOD 4 = MapMark THEN x := Map ELSE x := Array END; ASSERT(EmitPlain(out, x, count, 0, none) = Ok)
+    END
+  END;
+  EmitPart(out, body, from, LEN(body) - from); Flush(out)
+RETURN Take(out.done)
+END Joined;
+
+(* Read what this module made. Only a key that is there twice can be wrong with it. *)
+PROCEDURE Adopt(data: BYTES; VAR doc: Value; VAR err: Error): INTEGER;
+VAR job: Job; status: INTEGER;
+BEGIN
+  job.source := data; job.alone := TRUE; NoLimits(data, job.limits); status := Read(job, doc, err);
+  IF status # Ok THEN err.offset := -1; err.first := -1 END
+RETURN status
+END Adopt;
+
+(** The document as a Value, to read, to change, or for `SaveFile`. The Builder is empty afterwards, also after a failure.
+
+    InvalidState or InvalidValue for the first mistake: err.call is the number of the call, counted from 1, with this one as the last, and
+    err.path the array or map where it was. Duplicate for a key that is there twice: err.key is its path.
+    `doc` changes only on Ok. `err` is always set. *)
+PROCEDURE FinishValue*(VAR b: Builder; VAR doc: Value; VAR err: Error): INTEGER;
+VAR unused: Value; mistake: Error; status: INTEGER;
+BEGIN
+  INC(b.calls);
+  IF (b.failed = Ok) & ~Lacks(b) THEN
+    IF b.next = AtRoot THEN Mistake(b, InvalidState, IsEmpty) ELSIF b.next # AtEnd THEN Mistake(b, InvalidState, StillOpen) END
+  END;
+  IF b.failed = Ok THEN status := Adopt(Joined(b), doc, err)
+  ELSE
+    Refuse(mistake, b.failed, b.reason, -1); mistake.call := b.call; status := b.failed;
+    IF b.level > 0 THEN IF Adopt(Joined(b), unused, err) # Ok THEN mistake.path := err.path END END;
+    err := mistake
+  END;
+  Reset(b)
+RETURN status
+END FinishValue;
+
+(** The bytes of the document. Everything else is as for `FinishValue`. *)
+PROCEDURE Finish*(VAR b: Builder; VAR data: BYTES; VAR err: Error): INTEGER;
+VAR doc: Value; status: INTEGER;
+BEGIN status := FinishValue(b, doc, err); IF status = Ok THEN data := doc.data END
+RETURN status
+END Finish;
+END MsgPack.Document.

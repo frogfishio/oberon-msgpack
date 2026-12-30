@@ -1,0 +1,403 @@
+MODULE Main;
+(* Module MsgPack, the event reader and the writer, without a heap.
+   Cases holds messages with what a separate codec says about them, see tests/oracle. The rest is written out by hand. *)
+IMPORT Cases, D := Dump, M := MsgPack, I := MsgPack.Internal, B := Bytes, U := Bits.U64;
+
+CONST
+  Big = 400000;
+  (* The limits that the codec in tests/oracle has. *)
+  Depth = 64; Items = 100000H; Size = 1000000H;
+
+VAR big, out: ARRAY Big OF BYTE;
+    c: D.Case;
+
+PROCEDURE Range(start, count: INTEGER; VAR part: B.Range);
+BEGIN part.start := start; part.count := count
+END Range;
+
+(* A reader with these limits. *)
+PROCEDURE Ready(VAR r: M.Reader; depth, items, payload, root: INTEGER; policy: SET);
+VAR limits: M.Limits;
+BEGIN
+  limits.depth := depth; limits.items := items; limits.payload := payload; limits.root := root; limits.policy := policy;
+  ASSERT(M.Reset(r, limits))
+END Ready;
+
+(* A reader for any number of messages, with the limits of Defaults. *)
+PROCEDURE Stream(VAR r: M.Reader);
+VAR limits: M.Limits;
+BEGIN M.Defaults(limits); limits.policy := {M.Sequence}; ASSERT(M.Reset(r, limits))
+END Stream;
+
+(* ---- the cases ---- *)
+
+(* Write the event again. The array is only as large as the longest head, so it is emptied into out each time. *)
+PROCEDURE Copy(src: ARRAY OF BYTE; e: M.Event; VAR size: INTEGER);
+VAR small: ARRAY 15 OF BYTE; used, status, x: INTEGER; part: B.Range; real: REAL; truth: BOOLEAN;
+
+  PROCEDURE Empty;
+  BEGIN ASSERT(B.Copy(small, 0, used, out, size)); INC(size, used); used := 0
+  END Empty;
+
+BEGIN
+  status := M.Ok;
+  CASE e.kind OF
+    M.Null: status := M.WriteNull(small, used)
+  | M.Boolean: ASSERT(M.AsBool(e, truth)); status := M.WriteBool(small, used, truth)
+  | M.Unsigned, M.Negative: IF M.AsInt(e, x) THEN status := M.WriteInt(small, used, x) ELSE status := M.WriteUInt64(small, used, e.arg) END
+  | M.Float: ASSERT(M.AsReal(e, real)); status := M.WriteReal(small, used, real)
+  | M.Timestamp: status := M.WriteTimestamp(small, used, e.seconds, e.nanos)
+  | M.Array: status := M.WriteArray(small, used, M.Length(e))
+  | M.Map: status := M.WriteMap(small, used, M.Length(e))
+  | M.String, M.ByteString, M.Extension:
+      IF e.before = 0 THEN
+        IF e.kind = M.Extension THEN status := M.WriteExtensionHead(small, used, e.type, M.Length(e))
+        ELSE status := M.WriteHead(small, used, e.kind, M.Length(e))
+        END
+      END;
+      ASSERT(status = M.Ok); Empty; ASSERT(M.WriteRaw(out, size, src, e.payload) = M.Ok)
+  END;
+  ASSERT(status = M.Ok); Empty
+END Copy;
+
+(* Read the first limit bytes of c.data, first bytes at first and then step at a time. told: the last of them come with final. *)
+PROCEDURE Read(limit, first, step: INTEGER; told: BOOLEAN);
+VAR r: M.Reader; e, old: M.Event; input: B.Range; chunk: ARRAY 1030 OF BYTE; line: D.Line;
+    status, at, n, i, size, depth: INTEGER; whole, final: BOOLEAN;
+BEGIN
+  Ready(r, Depth, Items, Size, Size, {}); n := first; whole := FALSE; final := FALSE;
+  REPEAT
+    IF n > limit - at THEN n := limit - at END;
+    final := (at = limit) OR told & (at + n = limit);
+    FOR i := 0 TO LEN(chunk) - 1 DO chunk[i] := 193 END;
+    ASSERT(B.Copy(c.data, at, n, chunk, 3)); Range(3, n, input); INC(at, n); n := step;
+    REPEAT
+      old := e; status := M.Next(r, chunk, input, final, e);
+      IF status = M.Ready THEN
+        ASSERT(~whole & (e.depth = depth) & (M.Offset(r) = at - input.count));
+        IF (e.kind = M.Array) OR (e.kind = M.Map) THEN INC(depth) END; DEC(depth, e.closed);
+        whole := e.complete; ASSERT(whole = (e.last & (depth = 0)));
+        D.Event(line, chunk, e); Copy(chunk, e, size)
+      ELSE ASSERT((e.kind = old.kind) & (e.offset = old.offset) & (e.payload.start = old.payload.start) & (e.closed = old.closed))
+      END
+    UNTIL status # M.Ready;
+    IF status = M.NeedMore THEN ASSERT(~final & (input.count = 0) & (M.ErrorAt(r) = -1)) END
+  UNTIL status # M.NeedMore;
+  IF limit < c.size THEN ASSERT((status = M.Truncated) & ~whole & (M.ErrorAt(r) = limit))
+  ELSIF c.status # M.Ok THEN ASSERT((status = c.status) & ~whole & (M.ErrorAt(r) = c.at))
+  ELSE
+    ASSERT(whole); ASSERT(D.Same(line, c.dump));
+    IF M.Offset(r) = limit THEN ASSERT((status = M.End) & (M.ErrorAt(r) = -1)); ASSERT(M.Next(r, chunk, input, TRUE, e) = M.End)
+    ELSE ASSERT((status = M.Trailing) & (M.ErrorAt(r) = M.Offset(r)))
+    END;
+    IF c.short < 0 THEN ASSERT(size = M.Offset(r)); FOR i := 0 TO size - 1 DO ASSERT(out[i] = c.data[i]) END
+    ELSE ASSERT(size = c.short); FOR i := 0 TO size - 1 DO ASSERT(out[i] = c.shortest[i]) END
+    END
+  END;
+  IF status # M.End THEN                    (* a failure stays *)
+    at := M.ErrorAt(r); Range(0, 1, input); ASSERT(M.Next(r, chunk, input, FALSE, e) = M.InvalidState);
+    ASSERT((input.count = 1) & (M.ErrorAt(r) = at))
+  END
+END Read;
+
+(* A message fits when root is its size, and is TooLarge when that is one byte less. As long as it can still fit, no part of it is refused. *)
+PROCEDURE Exact;
+VAR r: M.Reader; e: M.Event; input: B.Range; size, k, status: INTEGER;
+
+  PROCEDURE Run(root, n: INTEGER): INTEGER;
+  VAR status: INTEGER;
+  BEGIN
+    Ready(r, Depth, Items, Size, root, {M.Sequence}); Range(0, n, input);
+    REPEAT status := M.Next(r, c.data, input, FALSE, e) UNTIL (status # M.Ready) OR e.complete
+  RETURN status
+  END Run;
+
+BEGIN
+  IF (c.status = M.Ok) & (c.size > 0) THEN
+    ASSERT(Run(Size, c.size) = M.Ready); size := M.Offset(r);
+    ASSERT(Run(size, size) = M.Ready); IF size > 1 THEN ASSERT(Run(size - 1, size) = M.TooLarge) END;
+    IF size <= 64 THEN FOR k := 0 TO size - 1 DO status := Run(size, k); ASSERT(status = M.NeedMore) END END
+  END
+END Exact;
+
+PROCEDURE AllCases;
+VAR at, i, k: INTEGER;
+BEGIN
+  FOR i := 1 TO Cases.Count DO
+    D.Next(at, c);
+    Read(c.size, 1024, 1024, TRUE); Read(c.size, 1, 1, FALSE); Read(c.size, 1, 3, TRUE); Exact;
+    IF c.size <= 64 THEN FOR k := 1 TO c.size - 1 DO Read(c.size, k, 1024, ODD(k)) END END;
+    IF (c.status2 = M.Ok) & (c.size <= 64) THEN FOR k := 0 TO c.size - 1 DO Read(k, 1024, 1024, TRUE); Read(k, 1, 1, FALSE) END END
+  END;
+  ASSERT(at = LEN(Cases.All))
+END AllCases;
+
+(* ---- the reader ---- *)
+
+(* {"a": [1, <00>]} 7 and more: every field of the events. *)
+PROCEDURE Fields;
+VAR r: M.Reader; e, blank: M.Event; input: B.Range; x: INTEGER; word: UINT64; real: REAL; truth: BOOLEAN;
+BEGIN
+  Stream(r); big[0] := 81H; Range(0, 1, input); ASSERT(M.Next(r, big, input, FALSE, e) = M.Ready);
+  ASSERT((e.kind = M.Map) & (M.Length(e) = 1) & (e.depth = 0) & (e.offset = 0) & ~e.key & e.last & (e.closed = 0) & ~e.complete);
+  ASSERT((input.start = 1) & (input.count = 0) & (M.Next(r, big, input, FALSE, e) = M.NeedMore));
+  big[0] := 0A1H; big[1] := 97; big[2] := 92H; big[3] := 1; big[4] := 0C4H; big[5] := 1; big[6] := 0; big[7] := 7;
+  Range(0, 8, input);
+  ASSERT(M.Next(r, big, input, FALSE, e) = M.Ready);
+  ASSERT((e.kind = M.String) & e.key & (e.offset = 1) & (e.depth = 1) & (M.Length(e) = 1) & (e.before = 0) & e.last);
+  ASSERT((e.payload.start = 1) & (e.payload.count = 1) & (input.start = 2) & (input.count = 6));
+  ASSERT(M.Next(r, big, input, FALSE, e) = M.Ready);
+  ASSERT((e.kind = M.Array) & ~e.key & (e.offset = 3) & (M.Length(e) = 2) & (e.payload.count = 0) & e.last & (e.closed = 0));
+  ASSERT(M.Next(r, big, input, FALSE, e) = M.Ready);
+  ASSERT((e.kind = M.Unsigned) & ~e.key & (e.arg = U.FromWord(1)) & (e.offset = 4) & (e.depth = 2) & (M.Length(e) = -1));
+  ASSERT(M.Next(r, big, input, FALSE, e) = M.Ready);
+  ASSERT((e.kind = M.ByteString) & (e.offset = 5) & (e.payload.start = 6) & (e.payload.count = 1) & e.last & (e.closed = 2) & e.complete);
+  (* The next message follows at once. *)
+  ASSERT((M.Next(r, big, input, FALSE, e) = M.Ready) & (e.kind = M.Unsigned) & (e.offset = 8) & (e.depth = 0) & e.complete & (e.closed = 0));
+  ASSERT((M.Next(r, big, input, FALSE, e) = M.NeedMore) & (M.Offset(r) = 9));
+  ASSERT((M.Next(r, big, input, TRUE, e) = M.End) & (M.ErrorAt(r) = -1));
+  (* A bad range changes nothing. *)
+  Range(0, Big + 1, input); ASSERT((M.Next(r, big, input, FALSE, e) = M.InvalidRange) & (input.count = Big + 1) & (e.offset = 8));
+  Range(-1, 1, input); ASSERT(M.Next(r, big, input, FALSE, e) = M.InvalidRange);
+  Range(7FFFFFFFFFFFFFFFH, 7FFFFFFFFFFFFFFFH, input); ASSERT(M.Next(r, big, input, FALSE, e) = M.InvalidRange);
+  Range(Big + 1, 0, input); ASSERT(M.Next(r, big, input, FALSE, e) = M.InvalidRange);
+  ASSERT((M.ErrorAt(r) = -1) & (M.Offset(r) = 9));
+  Range(0, 1, input); big[0] := 192; ASSERT((M.Next(r, big, input, FALSE, e) = M.Ready) & (e.kind = M.Null) & (e.offset = 9));
+  (* Contents in pieces. *)
+  big[0] := 0D9H; big[1] := 5; Range(0, 2, input); ASSERT(M.Next(r, big, input, FALSE, e) = M.NeedMore);
+  Range(100, 2, input); big[100] := 0C3H; big[101] := 0A9H;
+  ASSERT((M.Next(r, big, input, FALSE, e) = M.Ready) & (e.payload.start = 100) & (e.payload.count = 2) & (e.before = 0) & ~e.last & ~e.complete);
+  ASSERT(M.Next(r, big, input, FALSE, e) = M.NeedMore);
+  Range(100, 9, input); big[102] := 33;
+  ASSERT((M.Next(r, big, input, FALSE, e) = M.Ready) & (e.payload.count = 3) & (e.before = 2) & (M.Length(e) = 5) & e.last & e.complete);
+  ASSERT((e.offset = 10) & (input.start = 103));
+  (* The values, and nothing for another kind. *)
+  x := 5; real := 5.0; truth := TRUE; word := U.FromWord(5);
+  ASSERT(~M.AsInt(e, x) & ~M.AsUInt64(e, word) & ~M.AsReal(e, real) & ~M.AsBool(e, truth));
+  ASSERT((x = 5) & (word = U.FromWord(5)) & (real = 5.0) & truth);
+  e := blank; e.kind := M.Unsigned; e.arg := U.FromWord(7FFFFFFFFFFFFFFFH); ASSERT(M.AsInt(e, x) & (x = 7FFFFFFFFFFFFFFFH));
+  ASSERT(~M.AsReal(e, real) & ~M.AsBool(e, truth));
+  e.arg := U.FromWord(-1); ASSERT(~M.AsInt(e, x) & (x = 7FFFFFFFFFFFFFFFH) & M.AsUInt64(e, word) & (U.ToWord(word) = -1));
+  e.kind := M.Negative; e.arg := U.FromWord(7FFFFFFFFFFFFFFFH); ASSERT(M.AsInt(e, x) & (x + 7FFFFFFFFFFFFFFFH = -1) & ~M.AsUInt64(e, word));
+  e.kind := M.Boolean; e.arg := U.FromWord(0); ASSERT(M.AsBool(e, truth) & ~truth & ~M.AsInt(e, x) & (M.Length(e) = -1))
+END Fields;
+
+(* Read big[0 .. n) under the limits. *)
+PROCEDURE Limited(depth, items, payload, root, n: INTEGER; VAR at: INTEGER): INTEGER;
+VAR r: M.Reader; e: M.Event; input: B.Range; status: INTEGER;
+BEGIN
+  Ready(r, depth, items, payload, root, {M.Sequence}); Range(0, n, input);
+  REPEAT status := M.Next(r, big, input, FALSE, e) UNTIL (status # M.Ready) OR e.complete;
+  at := M.ErrorAt(r)
+RETURN status
+END Limited;
+
+PROCEDURE Limits;
+VAR r, fresh: M.Reader; e: M.Event; limits: M.Limits; input: B.Range; i, at: INTEGER;
+BEGIN
+  big[0] := 91H; big[1] := 91H; big[2] := 0C0H;
+  ASSERT((Limited(2, 9, 9, 9, 3, at) = M.Ready) & (at = -1)); ASSERT((Limited(1, 9, 9, 9, 3, at) = M.TooDeep) & (at = 1));
+  big[0] := 82H; big[1] := 1; big[2] := 91H; big[3] := 2; big[4] := 3; big[5] := 4;     (* six values *)
+  ASSERT(Limited(9, 6, 0, 9, 6, at) = M.Ready); ASSERT((Limited(9, 5, 9, 9, 6, at) = M.TooMany) & (at = 2));
+  ASSERT((Limited(9, 4, 9, 9, 6, at) = M.TooMany) & (at = 0));
+  ASSERT(Limited(9, 9, 9, 6, 6, at) = M.Ready); ASSERT((Limited(9, 9, 9, 5, 6, at) = M.TooLarge) & (at = 2));   (* 91 has one item, and two follow it *)
+  ASSERT((Limited(9, 9, 9, 4, 1, at) = M.TooLarge) & (at = 0)); ASSERT(Limited(9, 9, 9, 5, 1, at) = M.NeedMore);   (* two pairs are four items *)
+  big[5] := 0CCH; big[6] := 1; ASSERT((Limited(9, 9, 9, 6, 7, at) = M.TooLarge) & (at = 5));      (* inside a head *)
+  ASSERT((Limited(9, 9, 9, 6, 6, at) = M.TooLarge) & (at = 5)); ASSERT(Limited(9, 9, 9, 7, 6, at) = M.NeedMore);   (* before the rest of the head *)
+  big[0] := 0DDH; big[1] := 0; big[2] := 1; big[3] := 86H; big[4] := 0A0H;                  (* 100000 items *)
+  ASSERT((Limited(9, 100001, 9, 1000, 5, at) = M.TooLarge) & (at = 0)); ASSERT((Limited(9, 100001, 9, 100004, 5, at) = M.TooLarge) & (at = 0));
+  ASSERT(Limited(9, 100001, 9, 100005, 5, at) = M.NeedMore); big[0] := 0DFH;
+  ASSERT((Limited(9, 200001, 9, 200004, 5, at) = M.TooLarge) & (at = 0)); ASSERT(Limited(9, 200001, 9, 200005, 5, at) = M.NeedMore);
+  big[0] := 92H; big[1] := 0A3H; ASSERT((Limited(9, 9, 9, 5, 2, at) = M.TooLarge) & (at = 1)); ASSERT(Limited(9, 9, 9, 6, 2, at) = M.NeedMore);   (* a text, and one item after it *)
+  big[0] := 0C6H; big[1] := 0; big[2] := 0; big[3] := 0; big[4] := 4;                   (* four bytes, not sent *)
+  ASSERT(Limited(1, 1, 4, 9, 5, at) = M.NeedMore); ASSERT((Limited(1, 1, 3, 9, 5, at) = M.TooLarge) & (at = 0));
+  ASSERT((Limited(1, 1, 4, 8, 5, at) = M.TooLarge) & (at = 0));
+  (* The largest announcements, with the largest limits and with the default ones. *)
+  FOR i := 1 TO 4 DO big[i] := 255 END;
+  FOR i := 0 TO 3 DO
+    CASE i OF 0: big[0] := 0DBH | 1: big[0] := 0C6H | 2: big[0] := 0DDH | 3: big[0] := 0DFH END;
+    ASSERT(Limited(M.MaxDepth, 7FFFFFFFFFFFFFFFH, 7FFFFFFFFFFFFFFFH, 7FFFFFFFFFFFFFFFH, 5, at) IN {M.NeedMore, M.Ready});
+    ASSERT((Limited(32, 65536, 65536, 1048576, 5, at) = M.TooLarge + 18 * ORD(i >= 2)) & (at = 0))
+  END;
+  ASSERT(M.TooMany = M.TooLarge + 18);
+  (* The least limits. *)
+  big[0] := 0C0H; ASSERT(Limited(1, 1, 0, 1, 1, at) = M.Ready); big[0] := 90H; ASSERT(Limited(1, 1, 0, 1, 1, at) = M.Ready);
+  big[0] := 0A0H; ASSERT(Limited(1, 1, 0, 1, 1, at) = M.Ready); big[0] := 0CCH; ASSERT((Limited(1, 1, 0, 1, 2, at) = M.TooLarge) & (at = 0));
+  (* The largest depth, and map keys inside each other. *)
+  FOR i := 0 TO M.MaxDepth DO big[i] := 91H END; big[M.MaxDepth] := 0C0H;
+  ASSERT(Limited(M.MaxDepth, 999, 0, 999, M.MaxDepth + 1, at) = M.Ready);
+  big[M.MaxDepth] := 90H; ASSERT((Limited(M.MaxDepth, 999, 0, 999, M.MaxDepth + 1, at) = M.TooDeep) & (at = M.MaxDepth));
+
+  (* A reader is not ready before a Reset, and not after one that refuses. *)
+  Range(0, 1, input); big[0] := 0; ASSERT((M.Next(fresh, big, input, FALSE, e) = M.InvalidState) & (input.count = 1));
+  M.Defaults(limits); ASSERT((limits.depth = 32) & (limits.items = 65536) & (limits.payload = 65536) & (limits.root = 1048576) & (limits.policy = {}));
+  limits.depth := M.MaxDepth + 1; ASSERT(~M.Reset(r, limits)); ASSERT(M.Next(r, big, input, FALSE, e) = M.InvalidState);
+  limits.depth := 0; ASSERT(~M.Reset(r, limits)); limits.depth := 1;
+  limits.items := 0; ASSERT(~M.Reset(r, limits)); limits.items := 1;
+  limits.payload := -1; ASSERT(~M.Reset(r, limits)); limits.payload := 0;
+  limits.root := 0; ASSERT(~M.Reset(r, limits)); limits.root := 1;
+  limits.policy := {5}; ASSERT(~M.Reset(r, limits)); limits.policy := {M.RawText, M.Sequence}; ASSERT(M.Reset(r, limits));
+  ASSERT((M.ErrorAt(r) = -1) & (M.Offset(r) = 0));
+
+  (* Limits count for each message anew. *)
+  Ready(r, 1, 3, 1, 3, {M.Sequence}); Range(0, 30, input);
+  FOR i := 0 TO 9 DO big[3 * i] := 92H; big[3 * i + 1] := i; big[3 * i + 2] := i END;
+  FOR i := 0 TO 9 DO
+    ASSERT((M.Next(r, big, input, TRUE, e) = M.Ready) & (e.kind = M.Array) & (e.offset = 3 * i)); ASSERT(M.Next(r, big, input, TRUE, e) = M.Ready);
+    ASSERT((M.Next(r, big, input, TRUE, e) = M.Ready) & (U.ToWord(e.arg) = i) & e.complete & (e.closed = 1))
+  END;
+  ASSERT(M.Next(r, big, input, TRUE, e) = M.End)
+END Limits;
+
+(* What follows a message, nothing at all, and texts that are not UTF-8. *)
+PROCEDURE Policies;
+VAR r: M.Reader; e: M.Event; input: B.Range; line: D.Line;
+BEGIN
+  Range(0, 0, input); Stream(r); ASSERT(M.Next(r, big, input, TRUE, e) = M.End);
+  Ready(r, 1, 1, 9, 9, {}); ASSERT(M.Next(r, big, input, FALSE, e) = M.NeedMore); ASSERT((M.Next(r, big, input, TRUE, e) = M.Truncated) & (M.ErrorAt(r) = 0));
+  Ready(r, 1, 1, 9, 9, {}); big[0] := 1; big[1] := 2; Range(0, 1, input);
+  ASSERT((M.Next(r, big, input, FALSE, e) = M.Ready) & (M.Next(r, big, input, FALSE, e) = M.NeedMore) & (M.Next(r, big, input, TRUE, e) = M.End));
+  Range(1, 1, input); ASSERT((M.Next(r, big, input, FALSE, e) = M.Trailing) & (M.ErrorAt(r) = 1) & (input.count = 1));
+  big[0] := 0A2H; big[1] := 0C3H; big[2] := 28H;
+  Ready(r, 1, 1, 9, 9, {}); Range(0, 3, input); ASSERT((M.Next(r, big, input, FALSE, e) = M.InvalidUTF8) & (M.ErrorAt(r) = 1));
+  Ready(r, 1, 1, 9, 9, {M.RawText}); Range(0, 3, input); ASSERT(M.Next(r, big, input, FALSE, e) = M.Ready);
+  ASSERT((e.payload.start = 1) & (e.payload.count = 2) & e.complete);
+  (* A character that is cut and never completed, found with the last piece and placed in the first. *)
+  Ready(r, 1, 1, 9, 9, {}); Range(0, 2, input); ASSERT((M.Next(r, big, input, FALSE, e) = M.Ready) & ~e.last);
+  Range(2, 1, input); ASSERT((M.Next(r, big, input, FALSE, e) = M.InvalidUTF8) & (M.ErrorAt(r) = 1));
+  (* A map whose key is a map: the key flag belongs to the item directly in a map. *)
+  Ready(r, 9, 9, 9, 9, {}); big[0] := 81H; big[1] := 81H; big[2] := 1; big[3] := 91H; big[4] := 2; big[5] := 3; Range(0, 6, input);
+  WHILE M.Next(r, big, input, TRUE, e) = M.Ready DO D.Event(line, big, e) END;
+  ASSERT((line.used = 59) & (line.text[1] = ORD("k")) & (line.text[2] = ORD("{")) & (line.text[3] = ORD("k")) & (line.text[21] = ORD("[")))
+END Policies;
+
+(* ---- the writer ---- *)
+
+(* Lengths and counts at both sides of every boundary. head is written out by hand. *)
+PROCEDURE Boundary(kind, size, items: INTEGER; head: ARRAY OF BYTE);
+VAR r: M.Reader; e: M.Event; part, input: B.Range; used, i, total, status: INTEGER;
+BEGIN
+  FOR i := 0 TO items - 1 DO big[i] := 97 END; Range(0, size, part);
+  IF kind = M.String THEN status := M.WriteText(out, used, big, part)
+  ELSIF kind = M.ByteString THEN status := M.WriteBytes(out, used, big, part)
+  ELSIF kind = M.Extension THEN status := M.WriteExtension(out, used, 5, big, part)
+  ELSIF kind = M.Array THEN status := M.WriteArray(out, used, size)
+  ELSE status := M.WriteMap(out, used, size)
+  END;
+  ASSERT(status = M.Ok);
+  IF (kind = M.Array) OR (kind = M.Map) THEN FOR i := 0 TO items - 1 DO ASSERT(M.WriteInt(out, used, 97) = M.Ok) END END;
+  ASSERT(used = LEN(head) + items);
+  FOR i := 0 TO LEN(head) - 1 DO ASSERT(out[i] = head[i]) END;
+  FOR i := LEN(head) TO used - 1 DO ASSERT(out[i] = 97) END;
+  Ready(r, 1, 1000000, 1000000, 1000000, {}); Range(0, used, input); ASSERT(M.Next(r, out, input, TRUE, e) = M.Ready);
+  ASSERT((e.kind = kind) & (M.Length(e) = size));
+  total := 0; WHILE ~e.complete DO ASSERT(M.Next(r, out, input, TRUE, e) = M.Ready); INC(total) END;
+  IF (kind = M.Array) OR (kind = M.Map) THEN ASSERT(total = items) ELSE ASSERT((total = 0) & (e.payload.count = size)) END;
+  ASSERT(M.Next(r, out, input, TRUE, e) = M.End)
+END Boundary;
+
+PROCEDURE Head(kind, size, items, a, b, c, d, e, n: INTEGER);
+VAR h1: ARRAY 1 OF BYTE; h2: ARRAY 2 OF BYTE; h3: ARRAY 3 OF BYTE; h4: ARRAY 4 OF BYTE; h5: ARRAY 5 OF BYTE; h6: ARRAY 6 OF BYTE;
+BEGIN
+  h6[0] := a; h6[1] := b; h6[2] := c; h6[3] := d; h6[4] := e; h6[5] := 5;
+  IF n = 1 THEN ASSERT(B.Copy(h6, 0, 1, h1, 0)); Boundary(kind, size, items, h1)
+  ELSIF n = 2 THEN ASSERT(B.Copy(h6, 0, 2, h2, 0)); Boundary(kind, size, items, h2)
+  ELSIF n = 3 THEN ASSERT(B.Copy(h6, 0, 3, h3, 0)); Boundary(kind, size, items, h3)
+  ELSIF n = 4 THEN ASSERT(B.Copy(h6, 0, 4, h4, 0)); Boundary(kind, size, items, h4)
+  ELSIF n = 5 THEN ASSERT(B.Copy(h6, 0, 5, h5, 0)); Boundary(kind, size, items, h5)
+  ELSE Boundary(kind, size, items, h6)
+  END
+END Head;
+
+PROCEDURE Boundaries;
+BEGIN
+  Head(M.String, 0, 0, 0A0H, 0, 0, 0, 0, 1); Head(M.String, 31, 31, 0BFH, 0, 0, 0, 0, 1);
+  Head(M.String, 32, 32, 0D9H, 32, 0, 0, 0, 2); Head(M.String, 255, 255, 0D9H, 255, 0, 0, 0, 2);
+  Head(M.String, 256, 256, 0DAH, 1, 0, 0, 0, 3); Head(M.String, 65535, 65535, 0DAH, 255, 255, 0, 0, 3);
+  Head(M.String, 65536, 65536, 0DBH, 0, 1, 0, 0, 5);
+  Head(M.ByteString, 0, 0, 0C4H, 0, 0, 0, 0, 2); Head(M.ByteString, 255, 255, 0C4H, 255, 0, 0, 0, 2);
+  Head(M.ByteString, 256, 256, 0C5H, 1, 0, 0, 0, 3); Head(M.ByteString, 65535, 65535, 0C5H, 255, 255, 0, 0, 3);
+  Head(M.ByteString, 65536, 65536, 0C6H, 0, 1, 0, 0, 5);
+  Head(M.Extension, 0, 0, 0C7H, 0, 5, 0, 0, 3); Head(M.Extension, 1, 1, 0D4H, 5, 0, 0, 0, 2);
+  Head(M.Extension, 2, 2, 0D5H, 5, 0, 0, 0, 2); Head(M.Extension, 3, 3, 0C7H, 3, 5, 0, 0, 3);
+  Head(M.Extension, 4, 4, 0D6H, 5, 0, 0, 0, 2); Head(M.Extension, 8, 8, 0D7H, 5, 0, 0, 0, 2);
+  Head(M.Extension, 15, 15, 0C7H, 15, 5, 0, 0, 3); Head(M.Extension, 16, 16, 0D8H, 5, 0, 0, 0, 2);
+  Head(M.Extension, 17, 17, 0C7H, 17, 5, 0, 0, 3); Head(M.Extension, 255, 255, 0C7H, 255, 5, 0, 0, 3);
+  Head(M.Extension, 256, 256, 0C8H, 1, 0, 5, 0, 4); Head(M.Extension, 65535, 65535, 0C8H, 255, 255, 5, 0, 4);
+  Head(M.Extension, 65536, 65536, 0C9H, 0, 1, 0, 0, 6);
+  Head(M.Array, 0, 0, 90H, 0, 0, 0, 0, 1); Head(M.Array, 15, 15, 9FH, 0, 0, 0, 0, 1);
+  Head(M.Array, 16, 16, 0DCH, 0, 16, 0, 0, 3); Head(M.Array, 65535, 65535, 0DCH, 255, 255, 0, 0, 3);
+  Head(M.Array, 65536, 65536, 0DDH, 0, 1, 0, 0, 5);
+  Head(M.Map, 0, 0, 80H, 0, 0, 0, 0, 1); Head(M.Map, 15, 30, 8FH, 0, 0, 0, 0, 1);
+  Head(M.Map, 16, 32, 0DEH, 0, 16, 0, 0, 3); Head(M.Map, 65535, 131070, 0DEH, 255, 255, 0, 0, 3);
+  Head(M.Map, 65536, 131072, 0DFH, 0, 1, 0, 0, 5)
+END Boundaries;
+
+PROCEDURE Writing;
+VAR dst: ARRAY 20 OF BYTE; part: B.Range; used, i: INTEGER;
+
+  PROCEDURE Unchanged;
+  VAR i: INTEGER;
+  BEGIN FOR i := 0 TO LEN(dst) - 1 DO ASSERT(dst[i] = 77) END
+  END Unchanged;
+
+BEGIN
+  FOR i := 0 TO 19 DO dst[i] := 77 END;
+  (* One byte short. *)
+  used := 12; ASSERT((M.WriteInt(dst, used, 100000000H) = M.NoSpace) & (used = 12)); Unchanged;
+  used := 19; ASSERT((M.WriteTimestamp(dst, used, 0, 0) = M.NoSpace) & (used = 19)); Unchanged;
+  used := 20; ASSERT((M.WriteNull(dst, used) = M.NoSpace) & (M.WriteBool(dst, used, TRUE) = M.NoSpace)); Unchanged;
+  ASSERT((M.WriteArray(dst, used, 1) = M.NoSpace) & (M.WriteMap(dst, used, 1) = M.NoSpace));
+  used := 12; ASSERT((M.WriteReal(dst, used, 0.1) = M.NoSpace) & (used = 12)); Unchanged;
+  used := 17; Range(0, 3, part);
+  ASSERT((M.WriteText(dst, used, "abc"::bytes, part) = M.NoSpace) & (M.WriteBytes(dst, used, "abc"::bytes, part) = M.NoSpace) & (used = 17)); Unchanged;
+  used := 18; ASSERT((M.WriteRaw(dst, used, "abc"::bytes, part) = M.NoSpace) & (used = 18)); Unchanged;
+  (* A place or a range outside the array. *)
+  used := 21; ASSERT((M.WriteNull(dst, used) = M.InvalidRange) & (used = 21)); ASSERT(M.WriteRaw(dst, used, "abc"::bytes, part) = M.InvalidRange);
+  used := -1; ASSERT((M.WriteNull(dst, used) = M.InvalidRange) & (M.WriteRaw(dst, used, "abc"::bytes, part) = M.InvalidRange));
+  used := 0; Range(1, 3, part);
+  ASSERT((M.WriteText(dst, used, "abc"::bytes, part) = M.InvalidRange) & (M.WriteBytes(dst, used, "abc"::bytes, part) = M.InvalidRange));
+  ASSERT((M.WriteRaw(dst, used, "abc"::bytes, part) = M.InvalidRange) & (M.WriteExtension(dst, used, 1, "abc"::bytes, part) = M.InvalidRange)); Unchanged;
+  (* Values that the format does not have. *)
+  ASSERT((M.WriteTimestamp(dst, used, 0, -1) = M.InvalidValue) & (M.WriteTimestamp(dst, used, 0, 1000000000) = M.InvalidValue)); Range(0, 1, part);
+  ASSERT((M.WriteExtensionHead(dst, used, -1, 4) = M.InvalidValue) & (M.WriteExtensionHead(dst, used, 128, 4) = M.InvalidValue));
+  ASSERT((M.WriteExtension(dst, used, -1, "abc"::bytes, part) = M.InvalidValue) & (M.WriteExtension(dst, used, -129, "abc"::bytes, part) = M.InvalidValue));
+  ASSERT((M.WriteExtensionHead(dst, used, 1, 4294967296) = M.InvalidValue) & (M.WriteExtensionHead(dst, used, 1, -1) = M.InvalidValue));
+  ASSERT((M.WriteHead(dst, used, M.String, 4294967296) = M.InvalidValue) & (M.WriteHead(dst, used, M.String, -1) = M.InvalidValue));
+  ASSERT((M.WriteHead(dst, used, M.Array, 1) = M.InvalidValue) & (M.WriteArray(dst, used, 4294967296) = M.InvalidValue));
+  ASSERT((M.WriteMap(dst, used, -1) = M.InvalidValue) & (M.WriteArray(dst, used, -1) = M.InvalidValue) & (M.WriteMap(dst, used, 4294967296) = M.InvalidValue));
+  big[0] := 0C3H; ASSERT(M.WriteText(dst, used, big, part) = M.InvalidUTF8); ASSERT(used = 0); Unchanged;
+  (* The largest ones, and the types at both ends. *)
+  ASSERT((M.WriteArray(dst, used, 4294967295) = M.Ok) & (used = 5) & (dst[0] = 0DDH) & (dst[1] = 255) & (dst[4] = 255));
+  ASSERT((M.WriteExtension(dst, used, -128, "abc"::bytes, part) = M.Ok) & (used = 8) & (dst[5] = 0D4H) & (dst[6] = 128) & (dst[7] = 97));
+  ASSERT((M.WriteExtensionHead(dst, used, 127, 3) = M.Ok) & (used = 11) & (dst[8] = 0C7H) & (dst[9] = 3) & (dst[10] = 127));
+  used := 20; Range(3, 0, part); ASSERT((M.WriteRaw(dst, used, "abc"::bytes, part) = M.Ok) & (used = 20))
+END Writing;
+
+(* The length of every head, seen from every prefix of it: never shrinking, never beyond the array, and
+   right once the length and the type are there. The data of an extension is size bytes. *)
+PROCEDURE Heads;
+CONST Longest = 18;
+VAR head: ARRAY 32 OF BYTE; marker, size, width, used, n, before: INTEGER;
+BEGIN
+  ASSERT(I.MaxHead = Longest);
+  FOR marker := 0 TO 255 DO
+    FOR size := 0 TO 255 DO
+      FOR n := 0 TO 31 DO head[n] := 255 END; head[0] := marker; width := 0;
+      IF (marker >= 0C7H) & (marker <= 0C9H) THEN
+        width := LSL(1, marker - 0C7H); FOR n := 1 TO width - 1 DO head[n] := 0 END; head[width] := size
+      END;
+      before := 1;
+      FOR used := 1 TO Longest DO n := I.HeadSize(head, used); ASSERT((n >= before) & (n <= Longest)); before := n END;
+      IF width > 0 THEN
+        IF (size = 4) OR (size = 8) OR (size = 12) THEN ASSERT(n = 2 + width + size) ELSE ASSERT(n = 2 + width) END
+      END
+    END
+  END
+END Heads;
+
+PROCEDURE main(): INTEGER;
+BEGIN Fields; Limits; Policies; Writing; Boundaries; AllCases; Heads
+RETURN 0
+END main;
+END Main.

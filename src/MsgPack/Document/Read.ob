@@ -1,0 +1,348 @@
+MODULE MsgPack.Document;
+(* Reading. None of it is recursive, and no memory is taken for what the input only announces.
+   1. Scan checks the message and lists its values in the order in which they end.
+   2. Arrange numbers them so that the items of each array and map have numbers next to each other.
+   3. SortMaps puts the keys of each map in order, to find them again and to find equal ones. *)
+IMPORT C := MsgPack, I := MsgPack.Internal;
+
+CONST
+  (* What a node has. The index is one node after the other. *)
+  NodeSize = 4;
+  StartAt = 0;                  (* Where the value begins in the bytes. *)
+  LastAt = 1;                   (* The node of its last item. The one before it is the next node, and so on: they are listed backwards. *)
+  ParentAt = 2;                 (* The array or map it is in. *)
+  RanksAt = 3;                  (* For a map: where its part of ranks begins. *)
+
+TYPE
+  (* An array or map that is open while Scan reads. *)
+  Frame = RECORD
+    map: BOOLEAN;
+    total, begun: INTEGER;      (* Items, keys and values each for one, and how many of them have begun. *)
+    start, before: INTEGER;     (* Where it begins, and how many values had ended then. *)
+    key, item: INTEGER          (* Where the last key begins, and the last item of any kind. *)
+  END;
+
+  Job = RECORD
+    source: BYTES; origin: INTEGER;       (* The message begins there, *)
+    alone: BOOLEAN;                       (* and nothing may follow it. *)
+    loose: BOOLEAN;                       (* Do not look for equal keys. *)
+    limits: Limits;
+    size: INTEGER;                        (* Of the message. *)
+    pairs: INTEGER;                       (* In all maps. *)
+    reason, failed: INTEGER;              (* What is wrong, or C.Ok, and where. *)
+    path: STRING;                         (* The array or map around that place. *)
+    holder, second, first: INTEGER        (* For equal keys: the node of the map, and the numbers of the two pairs. *)
+  END;
+
+(* ---- Values ---- *)
+
+PROCEDURE Field(v: Value; node, field: INTEGER): INTEGER;
+RETURN FrozenEntry(v.index, v.width, node * NodeSize + field)
+END Field;
+
+(* The item that begins at offset at, and where its contents begin. FALSE if data ends in its head: then they cannot begin before contents. *)
+PROCEDURE HeadAt(data: BYTES; at: INTEGER; VAR item: I.Item; VAR contents: INTEGER; VAR known: BOOLEAN): BOOLEAN;
+VAR head: I.Head; blank: I.Item; used, need, size: INTEGER; whole: BOOLEAN;
+BEGIN
+  used := 0; need := 1; size := LEN(data);
+  WHILE (used < need) & (at + used < size) DO head[used] := data[at + used]; INC(used); need := I.HeadSize(head, used) END;
+  whole := used = need; contents := at + need; item := blank; known := FALSE;
+  IF whole THEN known := I.Decode(head, item) END
+RETURN whole
+END HeadAt;
+
+PROCEDURE Load(v: Value; node: INTEGER; VAR item: I.Item; VAR contents: INTEGER);
+VAR known: BOOLEAN;
+BEGIN ASSERT(HeadAt(v.data, Field(v, node, StartAt), item, contents, known) & known)
+END Load;
+
+(* How many items are in it, keys and values each for one. *)
+PROCEDURE Parts(item: I.Item): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; IF item.kind = Array THEN n := item.arg ELSIF item.kind = Map THEN n := 2 * item.arg END
+RETURN n
+END Parts;
+
+(* Item number part of an array or map with so many parts. *)
+PROCEDURE PartOf(v: Value; node, parts, part: INTEGER): INTEGER;
+RETURN Field(v, node, LastAt) + (parts - 1 - part)
+END PartOf;
+
+(* Where a value ends in the bytes: that is where its last item ends. *)
+PROCEDURE EndOf(v: Value; node: INTEGER): INTEGER;
+VAR item: I.Item; contents: INTEGER;
+BEGIN
+  Load(v, node, item, contents);
+  WHILE Parts(item) > 0 DO node := Field(v, node, LastAt); Load(v, node, item, contents) END;
+  IF I.HasContents(item.kind) THEN INC(contents, item.arg) END
+RETURN contents
+END EndOf;
+
+(* The pair of a map that is number place in the order of the keys. While a document is read, live has the ranks. *)
+PROCEDURE Ranked(v: Value; live: Table; node, place: INTEGER): INTEGER;
+VAR pair: INTEGER;
+BEGIN
+  place := Field(v, node, RanksAt) + place;
+  IF LEN(v.ranks) = 0 THEN pair := Entry(live, place) ELSE pair := FrozenEntry(v.ranks, v.width, place) END
+RETURN pair
+END Ranked;
+
+(* ---- Writing a value ---- *)
+
+(* As keys, 0.0 and -0.0 are equal. *)
+PROCEDURE Fold(VAR item: I.Item);
+BEGIN IF (item.kind = Float) & (item.arg = LSL(1, 63)) THEN item.arg := 0 END
+END Fold;
+
+(* Append a value in the shortest form. asKey: in the one form that all equal keys have, with the pairs of each map in the order of their
+   keys. Otherwise everything keeps its place. After most bytes it may stop. *)
+PROCEDURE EmitValue(VAR b: Buffer; v: Value; live: Table; node: INTEGER; asKey: BOOLEAN; most: INTEGER);
+VAR item: I.Item; contents, holder, parts, part, from, size: INTEGER; stack: Stack; sorted: BOOLEAN;
+BEGIN
+  holder := -1; parts := 0; part := 0; sorted := FALSE; from := Size(b);
+  REPEAT
+    Load(v, node, item, contents); IF asKey THEN Fold(item) END; EmitItem(b, item);
+    IF I.HasContents(item.kind) THEN size := item.arg; IF size > most THEN size := most END; EmitPart(b, v.data, contents, size) END;
+    IF Parts(item) > 0 THEN
+      Push(stack, holder); Push(stack, parts); Push(stack, part); Push(stack, ORD(sorted));
+      holder := node; parts := Parts(item); part := 0; sorted := asKey & (item.kind = Map)
+    ELSE
+      INC(part);
+      WHILE (holder >= 0) & (part = parts) DO
+        sorted := Pop(stack) = 1; part := Pop(stack) + 1; parts := Pop(stack); holder := Pop(stack)
+      END
+    END;
+    IF holder >= 0 THEN
+      IF sorted THEN node := PartOf(v, holder, parts, 2 * Ranked(v, live, holder, part DIV 2) + part MOD 2)
+      ELSE node := PartOf(v, holder, parts, part)
+      END
+    END
+  UNTIL (holder < 0) OR (Size(b) - from >= most);
+  Clear(stack)
+END EmitValue;
+
+(* ---- Step 1 ---- *)
+
+PROCEDURE PushFrame(VAR s: Stack; f: Frame);
+BEGIN
+  Push(s, ORD(f.map)); Push(s, f.total); Push(s, f.begun); Push(s, f.start); Push(s, f.before); Push(s, f.key); Push(s, f.item)
+END PushFrame;
+
+PROCEDURE PopFrame(VAR s: Stack; VAR f: Frame);
+BEGIN
+  f.item := Pop(s); f.key := Pop(s); f.before := Pop(s); f.start := Pop(s); f.begun := Pop(s); f.total := Pop(s); f.map := Pop(s) = 1
+END PopFrame;
+
+(* The step of a path to the item that has begun in f. *)
+PROCEDURE StepIn(source: BYTES; f: Frame; first: BOOLEAN): STRING;
+VAR s: STRING;
+BEGIN IF f.map THEN s := KeyStep(source, f.key, f.item, first) ELSE s := IndexStep(f.begun - 1) END
+RETURN s
+END StepIn;
+
+(* The path of the innermost of depth open arrays and maps, or of the first one that has it in a key. f is the innermost. *)
+PROCEDURE OpenPath(source: BYTES; VAR stack: Stack; VAR f: Frame; depth: INTEGER): STRING;
+VAR s, one: STRING; order: Stack; i: INTEGER; inKey: BOOLEAN;
+BEGIN
+  FOR i := 1 TO depth - 1 DO PopFrame(stack, f); PushFrame(order, f) END;
+  inKey := FALSE; i := 1;
+  WHILE (i < depth) & ~inKey DO
+    PopFrame(order, f); inKey := f.map & ODD(f.begun); IF ~inKey THEN one := StepIn(source, f, LEN(s) = 0); s := TakeText(s) + one END; INC(i)
+  END;
+  Clear(order)
+RETURN s
+END OpenPath;
+
+(* ends gets two numbers for each value: where it begins, and how many values it consists of, itself included.
+   The checks come in this order: a head that is not whole, its meaning, depth, entries, bytes, UTF-8, contents that are not whole.
+   Bytes counts what must still come too: the contents of this item, and one byte for each item that was announced and has not begun. *)
+PROCEDURE Scan(VAR job: Job; VAR ends: Table);
+VAR f: Frame; stack: Stack; item: I.Item; at, last, contents, size, depth, seen, waiting, room, count, have, bad: INTEGER; known, whole, going: BOOLEAN;
+
+  PROCEDURE Fail(reason, where: INTEGER);
+  BEGIN IF job.reason = C.Ok THEN job.reason := reason; job.failed := where END
+  END Fail;
+
+  PROCEDURE Leave(start, values: INTEGER);
+  BEGIN Put(ends, start - job.origin); Put(ends, values); INC(count)
+  END Leave;
+
+BEGIN
+  at := job.origin; last := LEN(job.source); depth := 0; seen := 1; waiting := 1; count := 0; going := TRUE;
+  WHILE going DO
+    IF depth > 0 THEN INC(f.begun); f.item := at; IF f.map & ODD(f.begun) THEN f.key := at END END;
+    size := 0; DEC(waiting); whole := HeadAt(job.source, at, item, contents, known);
+    room := job.limits.bytes - (contents - job.origin) - waiting;             (* below 0 if it cannot fit, whatever comes *)
+    IF ~whole THEN IF room < 0 THEN Fail(C.TooLarge, at) ELSE Fail(C.Truncated, last) END
+    ELSIF ~known THEN Fail(C.Malformed, at)
+    ELSE
+      IF I.HasContents(item.kind) THEN size := item.arg END;
+      IF ((item.kind = Array) OR (item.kind = Map)) & (depth >= job.limits.depth) THEN Fail(C.TooDeep, at)
+      ELSIF Parts(item) > job.limits.entries - seen THEN Fail(C.TooMany, at)
+      ELSIF (size > room) OR (Parts(item) > room) THEN Fail(C.TooLarge, at)
+      ELSE
+        have := last - contents; IF have > size THEN have := size END;
+        IF (item.kind = String) & ~job.limits.rawText & ~IsText(job.source, contents, have, have < size, bad) THEN Fail(C.InvalidUTF8, bad) END;
+        IF have < size THEN Fail(C.Truncated, last) END
+      END
+    END;
+    IF job.reason # C.Ok THEN
+      going := FALSE; IF depth > 0 THEN job.path := OpenPath(job.source, stack, f, depth) END
+    ELSIF Parts(item) > 0 THEN
+      IF depth > 0 THEN PushFrame(stack, f) END; INC(depth); INC(seen, Parts(item)); INC(waiting, Parts(item)); IF item.kind = Map THEN INC(job.pairs, item.arg) END;
+      f.map := item.kind = Map; f.total := Parts(item); f.begun := 0; f.start := at; f.before := count; at := contents
+    ELSE
+      Leave(at, 1); at := contents + size;
+      WHILE (depth > 0) & (f.begun = f.total) DO
+        Leave(f.start, count - f.before + 1); DEC(depth); IF depth > 0 THEN PopFrame(stack, f) END
+      END;
+      going := depth > 0
+    END
+  END;
+  Clear(stack); job.size := at - job.origin;
+  IF (job.reason = C.Ok) & job.alone & (at < last) THEN Fail(C.Trailing, at) END
+END Scan;
+
+(* ---- Step 2 ---- *)
+
+(* The value that ended last is the whole message and becomes node 0. The items of node 0 follow, then those of node 1, and so on. *)
+PROCEDURE Arrange(VAR v: Value; VAR ends: Table; pairs: INTEGER);
+VAR queue, parents, index: Table; next, child, stop, total, ranks: INTEGER; item: I.Item; contents: INTEGER; known: BOOLEAN;
+BEGIN
+  (* queue has the place in ends of each value, in the new order. *)
+  StartTable(queue, v.width); StartTable(parents, v.width); StartTable(index, v.width);
+  Put(queue, Entries(ends) DIV 2 - 1); Put(parents, 0); next := 0; total := 1; ranks := pairs;
+  WHILE next < total DO
+    child := Entry(queue, next); stop := child - Entry(ends, 2 * child + 1);
+    (* SortMaps goes from the last map to the first *)
+    IF stop < child - 1 THEN
+      ASSERT(HeadAt(v.data, Entry(ends, 2 * child), item, contents, known)); IF item.kind = Map THEN DEC(ranks, item.arg) END
+    END;
+    Put(index, Entry(ends, 2 * child)); Put(index, total); Put(index, Entry(parents, next)); Put(index, ranks);
+    DEC(child);
+    WHILE child > stop DO Put(queue, child); Put(parents, next); INC(total); DEC(child, Entry(ends, 2 * child + 1)) END;
+    INC(next)
+  END;
+  v.index := FreezeTable(index)
+END Arrange;
+
+(* ---- Step 3 ---- *)
+
+(* The order of two keys, by their bytes in keys: below, at or above 0. Nothing that is a whole value begins with another whole value, so
+   a difference comes before the end of the shorter one. *)
+PROCEDURE CompareKeys(keys: BYTES; places: Table; x, y: INTEGER): INTEGER;
+VAR i, j, stop, order: INTEGER;
+BEGIN
+  i := Entry(places, x); stop := Entry(places, x + 1); j := Entry(places, y); order := 0;
+  IF Entry(places, y + 1) - j < stop - i THEN stop := i + Entry(places, y + 1) - j END;
+  WHILE (order = 0) & (i < stop) DO order := keys[i] - keys[j]; INC(i); INC(j) END
+RETURN order
+END CompareKeys;
+
+(* One step of a merge sort: join the sorted runs of width entries in pairs. Equal keys keep their order. *)
+PROCEDURE MergeRuns(keys: BYTES; places, from: Table; width, count: INTEGER; VAR to: Table);
+VAR i, iEnd, j, jEnd: INTEGER; first: BOOLEAN;
+BEGIN
+  jEnd := 0;
+  WHILE jEnd < count DO
+    i := jEnd; iEnd := i + width; IF iEnd > count THEN iEnd := count END;
+    j := iEnd; jEnd := j + width; IF jEnd > count THEN jEnd := count END;
+    WHILE (i < iEnd) OR (j < jEnd) DO
+      IF i = iEnd THEN first := FALSE ELSIF j = jEnd THEN first := TRUE
+      ELSE first := CompareKeys(keys, places, Entry(from, i), Entry(from, j)) <= 0
+      END;
+      IF first THEN Put(to, Entry(from, i)); INC(i) ELSE Put(to, Entry(from, j)); INC(j) END
+    END
+  END
+END MergeRuns;
+
+(* The bytes of each key of a map in the form that equal keys share, one after the other, and where each begins.
+   The longest is cut where it cannot matter: this form is never longer than the input was, and a comparison ends within the shorter key.
+   So a map costs no more than all its keys but the longest, and keys that are maps with such keys again stay cheap: all of it grows as the
+   input times a logarithm. *)
+PROCEDURE GatherKeys(v: Value; ranks: Table; node, pairs: INTEGER; VAR places: Table): BYTES;
+VAR keys, one: Buffer; i, size, longest, which, second, key: INTEGER; item: I.Item; contents: INTEGER;
+BEGIN
+  longest := -1; second := 0; which := 0; StartTable(places, 8);   (* LIMITS.md#fixed-by-the-standard *)
+  FOR i := 0 TO pairs - 1 DO
+    size := Field(v, PartOf(v, node, 2 * pairs, 2 * i + 1), StartAt) - Field(v, PartOf(v, node, 2 * pairs, 2 * i), StartAt);
+    IF size > longest THEN second := longest; longest := size; which := i ELSIF size > second THEN second := size END
+  END;
+  FOR i := 0 TO pairs - 1 DO
+    Put(places, Size(keys)); key := PartOf(v, node, 2 * pairs, 2 * i); Load(v, key, item, contents);
+    IF Parts(item) > 0 THEN
+      size := NoEnd; IF i = which THEN size := second + 1 END; EmitValue(keys, v, ranks, key, TRUE, size)
+    ELSE
+      Fold(item); EmitItem(keys, item);
+      IF I.HasContents(item.kind) THEN
+        size := item.arg; IF (i = which) & (size > second + 1) THEN size := second + 1 END; EmitPart(keys, v.data, contents, size)
+      END
+    END
+  END;
+  Put(places, Size(keys)); Flush(keys)
+RETURN Take(keys.done)
+END GatherKeys;
+
+(* Put the pairs of a map in the order of their keys, at the end of ranks. If two keys are equal, second is the first pair that repeats an
+   earlier key, and first the pair that has it. Otherwise second is -1. *)
+PROCEDURE SortMap(v: Value; node, pairs: INTEGER; VAR ranks: Table; VAR second, first: INTEGER);
+VAR places, order, next: Table; keys: BYTES; i, x, y, width: INTEGER; ascending: BOOLEAN;
+BEGIN
+  second := -1; first := -1;
+  IF pairs = 1 THEN Put(ranks, 0)
+  ELSIF pairs > 1 THEN
+    keys := GatherKeys(v, ranks, node, pairs, places); ascending := TRUE; i := 1;
+    WHILE ascending & (i < pairs) DO ascending := CompareKeys(keys, places, i - 1, i) < 0; INC(i) END;
+    IF ascending THEN FOR i := 0 TO pairs - 1 DO Put(ranks, i) END
+    ELSE
+      StartTable(order, v.width); FOR i := 0 TO pairs - 1 DO Put(order, i) END; width := 1;
+      WHILE width < pairs DO
+        StartTable(next, v.width); MergeRuns(keys, places, order, width, pairs, next); order := next; width := 2 * width
+      END;
+      FOR i := 0 TO pairs - 1 DO
+        y := Entry(order, i); Put(ranks, y);
+        IF i > 0 THEN
+          x := Entry(order, i - 1);
+          IF ((second < 0) OR (y < second)) & (CompareKeys(keys, places, x, y) = 0) THEN second := y; first := x END
+        END
+      END
+    END
+  END
+END SortMap;
+
+(* Sort all maps, those inside others first, because a map can be a key. Of all repeated keys the first in the input counts. *)
+PROCEDURE SortMaps(VAR v: Value; VAR job: Job);
+VAR ranks: Table; node, second, first, at, contents: INTEGER; item: I.Item;
+BEGIN
+  StartTable(ranks, v.width);
+  FOR node := LEN(v.index) DIV (NodeSize * v.width) - 1 TO 0 BY -1 DO
+    Load(v, node, item, contents);
+    IF item.kind = Map THEN
+      SortMap(v, node, item.arg, ranks, second, first);
+      IF (second >= 0) & ~job.loose THEN
+        at := job.origin + Field(v, PartOf(v, node, 2 * item.arg, 2 * second), StartAt);
+        IF (job.reason = C.Ok) OR (at < job.failed) THEN
+          job.reason := Duplicate; job.failed := at; job.holder := node; job.second := second; job.first := first
+        END
+      END
+    END
+  END;
+  v.ranks := FreezeTable(ranks)
+END SortMaps;
+
+(* ---- All of it ---- *)
+
+(* job.reason is C.Ok if all is well. With Duplicate the document is complete too. *)
+PROCEDURE Run(VAR job: Job; VAR doc: Value);
+VAR ends: Table; v: Value; width: INTEGER;
+BEGIN
+  job.reason := C.Ok; job.failed := -1; job.pairs := 0; width := 4;
+  IF job.limits.bytes >= 80000000H THEN width := 8 END;   (* LIMITS.md#fixed-by-the-standard *)
+  StartTable(ends, width); Scan(job, ends);
+  IF job.reason = C.Ok THEN
+    v.width := width; v.data := Slice(job.source, job.origin, job.size);
+    Arrange(v, ends, job.pairs); IF job.pairs > 0 THEN SortMaps(v, job) END;
+    v.kind := KindAt(v, 0); doc := v
+  END
+END Run;
+END MsgPack.Document.

@@ -1,0 +1,53 @@
+MODULE Main;
+(* Find the key "port" in a map that comes in pieces, without a heap. *)
+IMPORT M := MsgPack, Bytes;
+
+TYPE
+  Search = RECORD
+    reader: M.Reader;
+    matched: INTEGER;                               (* so many bytes of the key are as wanted, or -1 *)
+    here, found, whole: BOOLEAN; value: INTEGER
+  END;
+
+(* Take the next piece. FALSE if the message is damaged, too large, or cut. *)
+PROCEDURE Feed(VAR s: Search; piece: ARRAY OF BYTE; count: INTEGER; final: BOOLEAN): BOOLEAN;
+VAR e: M.Event; rest: Bytes.Range; status, i: INTEGER; name: ARRAY 4 OF BYTE;
+BEGIN
+  ASSERT(Bytes.Copy("port"::bytes, 0, 4, name, 0)); rest.start := 0; rest.count := count;
+  REPEAT
+    status := M.Next(s.reader, piece, rest, final, e);
+    IF status = M.Ready THEN
+      IF (e.depth = 1) & e.key THEN                 (* a key of the outer map, or a piece of it *)
+        IF e.before = 0 THEN IF (e.kind = M.String) & (M.Length(e) = 4) THEN s.matched := 0 ELSE s.matched := -1 END END;
+        FOR i := 0 TO e.payload.count - 1 DO
+          IF s.matched >= 0 THEN IF piece[e.payload.start + i] = name[s.matched] THEN INC(s.matched) ELSE s.matched := -1 END END
+        END;
+        s.here := s.matched = 4
+      ELSIF (e.depth = 1) & s.here THEN s.found := M.AsInt(e, s.value); s.here := FALSE
+      END;
+      s.whole := e.complete
+    END
+  UNTIL status # M.Ready
+RETURN (status = M.NeedMore) OR (status = M.End)
+END Feed;
+
+PROCEDURE main(): INTEGER;
+VAR s: Search; limits: M.Limits; data: ARRAY 64 OF BYTE; piece: ARRAY 3 OF BYTE; text: Bytes.Range; used, at, n, status: INTEGER; good: BOOLEAN;
+BEGIN
+  (* {"host": "a.example", "port": 8080} *)
+  used := 0; text.start := 0;
+  status := M.WriteMap(data, used, 2);
+  text.count := 4; IF status = M.Ok THEN status := M.WriteText(data, used, "host"::bytes, text) END;
+  text.count := 9; IF status = M.Ok THEN status := M.WriteText(data, used, "a.example"::bytes, text) END;
+  text.count := 4; IF status = M.Ok THEN status := M.WriteText(data, used, "port"::bytes, text) END;
+  IF status = M.Ok THEN status := M.WriteInt(data, used, 8080) END;
+  ASSERT(status = M.Ok);
+
+  M.Defaults(limits); good := M.Reset(s.reader, limits); at := 0;
+  WHILE good & (at < used) DO                       (* three bytes at a time, as if they came from a network *)
+    n := used - at; IF n > LEN(piece) THEN n := LEN(piece) END;
+    ASSERT(Bytes.Copy(data, at, n, piece, 0)); INC(at, n); good := Feed(s, piece, n, at = used)
+  END;
+  ASSERT(good & s.whole & s.found & (s.value = 8080))
+RETURN 0 END main;
+END Main.

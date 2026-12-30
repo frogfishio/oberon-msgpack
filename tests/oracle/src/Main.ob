@@ -1,0 +1,265 @@
+MODULE Main;
+(* Write tests/core/src/Cases.ob, which is also tests/document/src/Cases.ob, to standard output.
+   Every expectation comes from Codec. Each line of the literal in it is one case:
+     input  shortest-encoding  dump  status  offset  status  offset
+   in hexadecimal and decimal, - for nothing, = for the shortest encoding if it is the input. The
+   first status and offset are those of the event reader for the first message of the input, the
+   second those for the input as one whole message. *)
+IMPORT C := Codec, S := Samples, Out := IO.Console, IO, Bytes, Text;
+
+CONST Seed = 20261226; Most = 4000;
+
+VAR
+  case, line, output: C.Buffer;
+  all: ARRAY 1000000 OF BYTE; start: ARRAY Most + 1 OF INTEGER; cases: INTEGER;
+
+PROCEDURE Say(s: STRING);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(s) - 1 DO C.Put(output, ORD(s[i])) END
+END Say;
+
+(* ---- the inputs, each once ---- *)
+
+(* End the case that was put together. *)
+PROCEDURE Add;
+VAR i, k, size: INTEGER; known: BOOLEAN;
+BEGIN
+  known := FALSE; i := 0;
+  WHILE (i < cases) & ~known DO
+    size := start[i + 1] - start[i]; k := 0;
+    IF size = case.n THEN WHILE (k < size) & (all[start[i] + k] = case.at[k]) DO INC(k) END; known := k = size END;
+    INC(i)
+  END;
+  IF ~known THEN
+    FOR k := 0 TO case.n - 1 DO all[start[cases] + k] := case.at[k] END; start[cases + 1] := start[cases] + case.n; INC(cases)
+  END;
+  case.n := 0
+END Add;
+
+PROCEDURE Hex(text: STRING);
+VAR i, d, value: INTEGER; half: BOOLEAN;
+BEGIN
+  half := FALSE; value := 0;
+  FOR i := 0 TO LEN(text) - 1 DO
+    IF text[i] # " " THEN
+      d := ORD(text[i]) - 48; IF d > 9 THEN DEC(d, 39) END; value := value * 16 + d; half := ~half;
+      IF ~half THEN C.Put(case, value); value := 0 END
+    END
+  END
+END Hex;
+
+PROCEDURE AddHex(text: STRING);
+BEGIN Hex(text); Add
+END AddHex;
+
+PROCEDURE Zeros(count: INTEGER);
+BEGIN WHILE count > 0 DO C.Put(case, 0); DEC(count) END
+END Zeros;
+
+PROCEDURE Repeat(text: STRING; count: INTEGER);
+BEGIN WHILE count > 0 DO Hex(text); DEC(count) END
+END Repeat;
+
+PROCEDURE AddValue(v: INTEGER);
+BEGIN C.Encode(v, case); Add
+END AddValue;
+
+PROCEDURE Numbers;
+VAR m, i, k, n: INTEGER; big: BOOLEAN; short: ARRAY 12 OF INTEGER;
+BEGIN
+  (* Every marker: alone, and followed by bytes that complete it where that is short. *)
+  FOR m := 0 TO 255 DO
+    C.Put(case, m); Add; C.Put(case, m); Zeros(20); Add;
+    C.Put(case, m); Hex("000100000100"); FOR i := 1 TO 39 DO C.Put(case, i) END; Add
+  END;
+  FOR i := 0 TO S.Edges - 1 DO AddValue(S.Int(S.edge[i], S.big[i])) END;
+  (* Every integer in every width that holds it. *)
+  FOR i := 0 TO S.Edges - 1 DO
+    n := S.edge[i]; big := S.big[i];
+    FOR k := 0 TO 3 DO
+      IF big & (k = 3) OR ~big & (n >= 0) & C.Fits(n, LSL(1, k)) THEN C.Put(case, 0CCH + k); C.PutNumber(case, n, LSL(1, k)); Add END;
+      IF ~big & ((k = 3) OR (n >= -LSL(1, 8 * LSL(1, k) - 1)) & (n < LSL(1, 8 * LSL(1, k) - 1))) THEN
+        C.Put(case, 0D0H + k); C.PutNumber(case, n, LSL(1, k)); Add
+      END
+    END
+  END;
+  FOR i := 0 TO S.Reals - 1 DO C.Put(case, 0CBH); C.PutNumber(case, S.real[i], 8); Add END;
+  short[0] := 0; short[1] := 1; short[2] := 2; short[3] := 7FFFFFH; short[4] := 800000H; short[5] := 7F7FFFFFH; short[6] := 7F800000H;
+  short[7] := 7F800001H; short[8] := 7FC00000H; short[9] := 0FFC00001H; short[10] := 80000001H; short[11] := 80000000H;
+  FOR i := 0 TO 11 DO C.Put(case, 0CAH); C.PutNumber(case, short[i], 4); Add END
+END Numbers;
+
+PROCEDURE PutTime(width: INTEGER);
+BEGIN
+  IF width = 4 THEN C.PutNumber(case, 5, 4) ELSIF width = 8 THEN C.PutNumber(case, LSL(7, 34) + 5, 8)
+  ELSE C.PutNumber(case, 7, 4); C.PutNumber(case, -5, 8)
+  END
+END PutTime;
+
+PROCEDURE Timestamps;
+VAR i, k, w, size: INTEGER;
+BEGIN
+  FOR i := 0 TO S.Times - 1 DO
+    AddValue(S.Time(S.seconds[i], S.nanos[i])); Hex("c70cff"); C.PutNumber(case, S.nanos[i], 4); C.PutNumber(case, S.seconds[i], 8); Add
+  END;
+  Hex("c70cff"); C.PutNumber(case, 1000000000, 4); Zeros(8); Add;
+  Hex("d7ff"); C.PutNumber(case, LSL(1000000000, 34), 8); Add;
+  AddHex("c704ff00000000");
+  FOR i := 0 TO 16 DO
+    IF i IN {0, 1, 2, 3, 5, 7, 9, 11, 13, 16} THEN C.Put(case, 0C7H); C.Put(case, i); C.Put(case, 255); Zeros(i); Add END
+  END;
+  AddHex("d4ff00");
+  (* Timestamps of every size with every width of length. The first two once overran the head of the reader. *)
+  AddHex("c8000cff3b9ac9ff7fffffffffffffff"); AddHex("c90000000cff000000017fffffffffffffff");
+  FOR size := 4 TO 12 BY 4 DO
+    FOR i := 0 TO 2 DO
+      w := LSL(1, i);
+      FOR k := 0 TO 2 DO
+        IF k = 1 THEN C.Put(case, 92H) END; C.Put(case, 0C7H + i); C.PutNumber(case, size - ORD(k = 2), w); C.Put(case, 255); PutTime(size);
+        IF k = 1 THEN C.Put(case, 1) END; Add        (* and then with a wrong length *)
+      END
+    END
+  END;
+  AddHex("d5ff0000"); Hex("d8ff"); Zeros(16); Add
+END Timestamps;
+
+(* A text that need not be UTF-8: alone, after and before a valid character, and in an array. *)
+PROCEDURE BadText(hex: STRING);
+VAR v, i: INTEGER;
+
+  PROCEDURE Keep(text: STRING);
+  VAR i: INTEGER;
+  BEGIN case.n := 0; Hex(text); FOR i := 0 TO case.n - 1 DO C.Keep(v, case.at[i]) END; case.n := 0
+  END Keep;
+
+BEGIN
+  FOR i := 0 TO 2 DO
+    v := C.New(C.Text); IF i = 1 THEN Keep("c3a9") END; Keep(hex); IF i = 2 THEN Keep("616263") END;
+    AddValue(v); C.Put(case, 92H); C.Encode(v, case); C.Put(case, 1); Add
+  END
+END BadText;
+
+PROCEDURE Texts;
+BEGIN
+  BadText("80"); BadText("c0af"); BadText("c1bf"); BadText("c2"); BadText("c241"); BadText("e0809f"); BadText("e09fbf"); BadText("e0a0");
+  BadText("eda080"); BadText("edbfbf"); BadText("efbf"); BadText("f08fbfbf"); BadText("f09f98"); BadText("f4908080"); BadText("f5808080");
+  BadText("ff"); BadText("fe"); BadText("e282"); BadText("e28241"); BadText("f0"); BadText("c280"); BadText("dfbf"); BadText("e0a080");
+  BadText("ed9fbf"); BadText("ee8080"); BadText("efbfbf"); BadText("f0908080"); BadText("f48fbfbf"); BadText("00")
+END Texts;
+
+(* A map with these keys and null values. *)
+PROCEDURE Keys(list: STRING);
+VAR rest, key: STRING; count: INTEGER;
+BEGIN
+  count := 1 + Text.Count(list, " "); C.Put(case, 80H + count); rest := list;
+  WHILE Text.Cut(rest, " ", key, rest) DO Hex(key); Hex("c0") END; Hex(rest); Hex("c0"); Add
+END Keys;
+
+(* A map with enough keys to be sorted, 40 numbers and up to two more. *)
+PROCEDURE ManyKeys(a, b: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  C.Put(case, 0DEH); C.PutNumber(case, 40 + ORD(a >= 0) + ORD(b >= 0), 2);
+  FOR i := 0 TO 39 DO C.Put(case, i * 7 MOD 40); Hex("c0") END;
+  IF a >= 0 THEN Hex("cc"); C.Put(case, a); Hex("c0") END; IF b >= 0 THEN Hex("cc"); C.Put(case, b); Hex("c0") END; Add
+END ManyKeys;
+
+PROCEDURE TextKeys(again: BOOLEAN);
+VAR i: INTEGER;
+
+  PROCEDURE Key(i: INTEGER);
+  VAR s: STRING; k: INTEGER;
+  BEGIN s := "k" + Text.FromInt(i * 11 MOD 30); C.Put(case, 0A0H + LEN(s)); FOR k := 0 TO LEN(s) - 1 DO C.Put(case, ORD(s[k])) END; C.Put(case, 1)
+  END Key;
+
+BEGIN C.Put(case, 0DEH); C.PutNumber(case, 30 + ORD(again), 2); FOR i := 0 TO 29 DO Key(i) END; IF again THEN Key(4) END; Add
+END TextKeys;
+
+PROCEDURE Maps;
+VAR i, k: INTEGER; one: ARRAY 3 OF STRING;
+BEGIN
+  one[0] := "01"; one[1] := "cc01"; one[2] := "d30000000000000001";
+  FOR i := 0 TO 2 DO FOR k := 0 TO 2 DO Keys(one[i] + " " + one[k]) END END;
+  Keys("01 a131"); Keys("01 ca3f800000"); Keys("01 c3"); Keys("a161 c40161"); Keys("d40061 d40161"); Keys("c0 c2"); Keys("c0 c0"); Keys("c2 c2");
+  Keys("c2 c3"); Keys("ca00000000 ca80000000"); Keys("ca7fc00000 cb7ff8000000000000"); Keys("ca3f800000 cb3ff0000000000000");
+  Keys("cfffffffffffffffff ff"); Keys("cfffffffffffffffff cfffffffffffffffff"); Keys("d6ff00000001 c70cff000000000000000000000001");
+  Keys("d6ff00000001 d7ff0000000400000001"); Keys("d40061 c7010061"); Keys("c40161 c5000161"); Keys("90 90"); Keys("80 01"); Keys("a162 a161 a162");
+  Keys("01 90 01"); Keys("01 01 90"); Keys("a161 a16161 a0 a0");
+  Keys("82010203c0 8203c0cc0102"); Keys("82010203c0 82010203c2"); Keys("920102 dc00020102"); Keys("920102 920201"); Keys("9100 91ca00000000");
+  Keys("91ca00000000 91ca80000000"); Keys("81810102c0 81dc0000c0 81810102c0"); Keys("8201c001c0 01 01"); Keys("9190 9180 9191c0"); Keys("90 01 8101c0 c0 02 90");
+  AddHex("82018205c005c001c0");          (* equal keys inside and outside *)
+  ManyKeys(-1, -1); ManyKeys(3, -1); ManyKeys(39, -1); ManyKeys(3, 9); TextKeys(FALSE); TextKeys(TRUE)
+END Maps;
+
+PROCEDURE Containers;
+VAR i: INTEGER;
+BEGIN
+  FOR i := 63 TO 65 DO Repeat("91", i); AddHex("c0") END; FOR i := 63 TO 64 DO Repeat("8101", i); AddHex("c0") END;
+  Repeat("91", 63); AddHex("90"); Repeat("91", 64); AddHex("80");
+  AddHex("dc0000"); AddHex("dd00000000"); AddHex("de0000"); AddHex("df00000000"); AddHex("9390809390c080"); AddHex("ddffffffff"); AddHex("dfffffffff");
+  AddHex("dd000fffff"); AddHex("dd00100000"); AddHex("df0007ffff"); AddHex("df00080000"); AddHex("c6ffffffff"); AddHex("dbffffffff");
+  AddHex("c9ffffffff05"); AddHex("c601000000"); AddHex("92c1c1"); AddHex("9201c1"); AddHex("82a161"); AddHex("82a161c1")
+END Containers;
+
+PROCEDURE PutAll(b: C.Buffer);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO b.n - 1 DO C.Put(case, b.at[i]) END
+END PutAll;
+
+(* Values in their shortest and in longer forms, several in a row, and damaged ones. *)
+PROCEDURE Seeded;
+VAR i, k, v, more: INTEGER; data: C.Buffer;
+BEGIN
+  FOR i := 1 TO 120 DO
+    C.Clear; v := S.Value(3, 5); data.n := 0; S.Loose(v, data);
+    IF data.n < 300 THEN
+      AddValue(v); PutAll(data); Add;
+      more := S.Value(1, 6); PutAll(data); CASE S.Pick(3) OF 0: C.Put(case, 0) | 1: C.Put(case, 0C1H) | 2: C.Encode(more, case) END; Add;
+      FOR k := 1 TO 2 DO PutAll(data); S.Damage(case); Add END
+    END
+  END
+END Seeded;
+
+(* ---- the lines ---- *)
+
+PROCEDURE PutHex(b: C.Buffer);
+VAR i: INTEGER;
+BEGIN IF b.n = 0 THEN Say("-") END; FOR i := 0 TO b.n - 1 DO C.Hex(output, b.at[i], 2) END
+END PutHex;
+
+PROCEDURE Same(a, b: C.Buffer; count: INTEGER): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; IF a.n = count THEN WHILE (i < count) & (a.at[i] = b.at[i]) DO INC(i) END END
+RETURN (a.n = count) & (i = count)
+END Same;
+
+PROCEDURE Line(i: INTEGER);
+VAR k, v, status, at, end, keys, keyAt, status2, at2, end2, again: INTEGER; data, short: C.Buffer;
+BEGIN
+  C.Clear; data.n := 0; FOR k := start[i] TO start[i + 1] - 1 DO C.Put(data, all[k]) END;
+  C.Decode(data, 0, v, status, at, end, keys, keyAt); Say("    "); PutHex(data); Say(" ");
+  IF status # C.Ok THEN Say("- -")
+  ELSE
+    short.n := 0; C.Encode(v, short); ASSERT(short.n <= end); line.n := 0; C.Dump(v, line);
+    IF Same(short, data, end) THEN Say("=") ELSE PutHex(short) END; Say(" ");
+    FOR k := 0 TO line.n - 1 DO C.Put(output, line.at[k]) END;
+    C.Decode(short, 0, again, status2, at2, end2, keys, keyAt); case.n := 0; C.Dump(again, case); ASSERT(Same(line, case, case.n))
+  END;
+  C.Judge(data, 0, TRUE, again, status2, at2, end2);
+  Say(" " + Text.FromInt(status) + " " + Text.FromInt(at) + " " + Text.FromInt(status2) + " " + Text.FromInt(at2) + "\n")
+END Line;
+
+PROCEDURE main(): INTEGER;
+VAR i, sent: INTEGER; part: Bytes.Range;
+BEGIN
+  S.Seed(Seed);
+  (* The example on the specification's front page, the message of the first plan, and nothing. *)
+  AddHex("82a7636f6d70616374c3a6736368656d6100"); AddHex("82a1619201ffa162c40100"); Add;
+  Numbers; Timestamps; Texts; Maps; Containers; Seeded;
+  Say("MODULE Cases;\n(* Generated by tests/oracle with the codec in it, which shares no code with the library.\n");
+  Say("   Do not edit. tests/oracle/src/Main.ob explains the lines. *)\n\nCONST Count* = " + Text.FromInt(cases) + ";\n");
+  Say("  All* = \"\"\"\n"); FOR i := 0 TO cases - 1 DO Line(i) END; Say("\n    \"\"\"::bytes;\nEND Cases.\n");
+  part.start := 0; part.count := output.n; ASSERT(Out.WriteAllRange(Out.Stdout, output.at, part, sent) = IO.Ok)
+RETURN 0
+END main;
+END Main.

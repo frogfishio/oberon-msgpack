@@ -1,0 +1,19 @@
+MODULE Main;
+IMPORT D := MsgPack.Document, C := IO.Console;
+
+PROCEDURE main(): INTEGER;
+VAR doc: D.Value; err: D.Error; status, ignored: INTEGER;
+BEGIN
+  status := D.LoadFile("user.msgpack", doc, err);
+  IF status = D.FileMissing THEN status := D.Ok END;            (* begin with an empty document *)
+  IF status # D.Ok THEN ignored := C.PrintLine(D.Explain(err))
+  ELSE
+    status := D.SetInt(doc, "logins", D.IntOr(doc, "logins", 0) + 1);
+    IF status # D.Ok THEN ignored := C.PrintLine("logins: " + D.Describe(status))
+    ELSE
+      status := D.SaveFile("user.msgpack", doc, err);
+      IF status # D.Ok THEN ignored := C.PrintLine(D.Explain(err)) END
+    END
+  END
+RETURN status END main;
+END Main.

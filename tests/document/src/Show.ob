@@ -1,0 +1,109 @@
+MODULE Show;
+(* A document as the line of Dump in tests/oracle/src/Codec.ob, and hexadecimal digits. *)
+IMPORT SYSTEM, D := MsgPack.Document, U := Bits.U64, Text, Builder := Text.Builder;
+
+PROCEDURE Digit(c: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN IF c < 58 THEN n := c - 48 ELSE n := c - 87 END
+RETURN n
+END Digit;
+
+(* The bytes that a hexadecimal text names. Spaces are ignored. *)
+PROCEDURE X*(hex: STRING): BYTES;
+VAR i, n: INTEGER; block: ARRAY 64 OF BYTE; one: ARRAY 1 OF BYTE; result: BYTES;
+BEGIN
+  i := 0; n := 0;
+  WHILE i < LEN(hex) DO
+    IF hex[i] = " " THEN INC(i)
+    ELSE
+      IF n = LEN(block) THEN result := result + BYTES(block); n := 0 END;
+      block[n] := 16 * Digit(ORD(hex[i])) + Digit(ORD(hex[i + 1])); INC(n); INC(i, 2)
+    END
+  END;
+  FOR i := 0 TO n - 1 DO one[0] := block[i]; result := result + BYTES(one) END
+RETURN result
+END X;
+
+PROCEDURE Hex(VAR b: Builder.Builder; x, digits: INTEGER);
+VAR i, d: INTEGER;
+BEGIN
+  FOR i := digits - 1 TO 0 BY -1 DO
+    d := ASR(x, 4 * i) MOD 16; IF d < 10 THEN INC(d, 48) ELSE INC(d, 87) END; ASSERT(Builder.AppendChar(b, CHR(d)))
+  END
+END Hex;
+
+PROCEDURE HexBytes(VAR b: Builder.Builder; data: BYTES);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(data) - 1 DO Hex(b, data[i], 2) END
+END HexBytes;
+
+(* The hexadecimal digits of some bytes. *)
+PROCEDURE H*(data: BYTES): STRING;
+VAR b: Builder.Builder;
+BEGIN ASSERT(Builder.Init(b, 2 * LEN(data) + 1)); HexBytes(b, data)
+RETURN Builder.Snapshot(b)
+END H;
+
+(* Walk v. *)
+PROCEDURE Dump*(VAR b: Builder.Builder; v: D.Value);
+VAR truth, map: BOOLEAN; int, nanos, i: INTEGER; word: UINT64; real: REAL; text: STRING; data: BYTES; key, x: D.Value;
+
+  PROCEDURE Put(s: STRING);
+  BEGIN ASSERT(Builder.Append(b, s))
+  END Put;
+
+BEGIN
+  CASE D.Kind(v) OF
+    D.Null: Put("n")
+  | D.Boolean: ASSERT(D.GetBool(v, "", truth) = D.Ok); IF truth THEN Put("T") ELSE Put("F") END
+  | D.Integer:
+      IF D.GetInt(v, "", int) = D.Ok THEN Put("i"); Hex(b, int, 16)
+      ELSE ASSERT((D.GetInt(v, "", int) = D.Overflow) & (D.GetUInt64(v, "", word) = D.Ok)); Put("u"); Hex(b, U.ToWord(word), 16)
+      END
+  | D.Float: ASSERT(D.GetReal(v, "", real) = D.Ok); Put("r"); Hex(b, U.ToWord(SYSTEM.VAL(UINT64, real)), 16)
+  | D.String: ASSERT((D.GetText(v, "", text) = D.Ok) & (D.GetRawText(v, "", data) = D.Ok)); ASSERT(Text.Encode(text) = data); Put("s"); HexBytes(b, data); Put(".")
+  | D.ByteString: ASSERT(D.GetBytes(v, "", data) = D.Ok); Put("y"); HexBytes(b, data); Put(".")
+  | D.Timestamp: ASSERT(D.GetTimestamp(v, "", int, nanos) = D.Ok); Put("t"); Hex(b, int, 16); Hex(b, nanos, 16)
+  | D.Extension: ASSERT(D.GetExtension(v, "", int, data) = D.Ok); Put("x"); Hex(b, int, 2); HexBytes(b, data); Put(".")
+  | D.Array, D.Map:
+      map := D.Kind(v) = D.Map; i := 0; IF map THEN Put("{") ELSE Put("[") END;
+      WHILE D.Next(v, i, x) DO
+        ASSERT(D.KeyValue(x, key) = map); IF map THEN Put("k"); Dump(b, key) END;
+        Dump(b, x)
+      END;
+      ASSERT(i = D.Count(v)); IF map THEN Put("}") ELSE Put("]") END
+  END
+END Dump;
+
+(* The same as a text. *)
+PROCEDURE Line*(v: D.Value): STRING;
+VAR b: Builder.Builder;
+BEGIN ASSERT(Builder.Init(b, 100000)); Dump(b, v)
+RETURN Builder.Snapshot(b)
+END Line;
+
+(* Give v to a Builder call by call. *)
+PROCEDURE Rebuild*(VAR b: D.Builder; v: D.Value);
+VAR truth: BOOLEAN; int, nanos, i: INTEGER; word: UINT64; real: REAL; text: STRING; data: BYTES; key, x: D.Value; err: D.Error;
+BEGIN
+  CASE D.Kind(v) OF
+    D.Null: D.AddNull(b)
+  | D.Boolean: ASSERT(D.GetBool(v, "", truth) = D.Ok); D.AddBool(b, truth)
+  | D.Integer: IF D.GetInt(v, "", int) = D.Ok THEN D.AddInt(b, int) ELSE ASSERT(D.GetUInt64(v, "", word) = D.Ok); D.AddUInt64(b, word) END
+  | D.Float: ASSERT(D.GetReal(v, "", real) = D.Ok); D.AddReal(b, real)
+  | D.String: ASSERT(D.GetText(v, "", text) = D.Ok); D.AddText(b, text)
+  | D.ByteString: ASSERT(D.GetBytes(v, "", data) = D.Ok); D.AddBytes(b, data)
+  | D.Timestamp: ASSERT(D.GetTimestamp(v, "", int, nanos) = D.Ok); D.AddTimestamp(b, int, nanos)
+  | D.Extension: ASSERT(D.GetExtension(v, "", int, data) = D.Ok); D.AddExtension(b, int, data)
+  | D.Array: D.BeginArray(b); i := 0; WHILE D.Next(v, i, x) DO Rebuild(b, x) END; D.EndArray(b)
+  | D.Map:
+      D.BeginMap(b); i := 0;
+      WHILE D.Next(v, i, x) DO
+        ASSERT(D.KeyValue(x, key)); text := D.Key(x);
+        IF text # "" THEN D.AddKey(b, text) ELSIF (D.Kind(key) = D.Integer) & (D.GetInt(key, "", int) = D.Ok) THEN D.AddLabel(b, int) ELSE ASSERT(D.Parse(D.Format(key), key, err) = D.Ok); D.AddKeyValue(b, key) END;
+        Rebuild(b, x)
+      END;
+      D.EndMap(b)
+  END
+END Rebuild;
+END Show.

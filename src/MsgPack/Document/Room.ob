@@ -1,0 +1,200 @@
+MODULE MsgPack.Document;
+(* Lists that grow, and conversions between bytes and texts. Nothing here is sized after a number in the input: a list grows by what is
+   put into it. *)
+IMPORT I := MsgPack.Internal, Bytes, Managed := Bytes.Managed, Strings := Text, UTF8 := Text.UTF8;
+
+CONST NoEnd = 7FFFFFFFFFFFFFFFH;            (* for EmitValue: all of it *)   (* LIMITS.md#fixed-by-the-standard *)
+
+TYPE
+  (* Numbers from 0 on, each in width bytes. It only grows. Frozen, it is a value of type BYTES. *)
+  Table = RECORD done: BYTES; block: ARRAY 1024 OF BYTE; used, width: INTEGER END;   (* LIMITS.md#blocks-for-copying *)
+
+  (* Bytes that are written one after the other. *)
+  Buffer = RECORD done: BYTES; block: ARRAY 1024 OF BYTE; used: INTEGER END;   (* LIMITS.md#blocks-for-copying *)
+
+  (* Numbers of which the last comes out first. Clear gives the memory back. *)
+  Chunk = POINTER TO RECORD a: ARRAY 512 OF INTEGER; below: Chunk END;   (* LIMITS.md#blocks-for-copying *)
+  Stack = RECORD top: Chunk; used: INTEGER END;
+
+(* Hand over the only reference, so that + can extend it in place. *)
+PROCEDURE Take(VAR data: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := data; data := empty
+RETURN result
+END Take;
+
+PROCEDURE TakeText(VAR s: STRING): STRING;
+VAR result, empty: STRING;
+BEGIN result := s; s := empty
+RETURN result
+END TakeText;
+
+(* The first count bytes of an array. *)
+PROCEDURE Frozen(a: ARRAY OF BYTE; count: INTEGER): BYTES;
+VAR result: BYTES;
+BEGIN ASSERT(Managed.Freeze(a, count, result) = Managed.Ok)
+RETURN result
+END Frozen;
+
+(* ---- Tables ---- *)
+
+PROCEDURE StartTable(VAR t: Table; width: INTEGER);
+VAR empty: BYTES;
+BEGIN t.done := empty; t.used := 0; t.width := width
+END StartTable;
+
+PROCEDURE Entries(t: Table): INTEGER;
+RETURN (LEN(t.done) + t.used) DIV t.width
+END Entries;
+
+PROCEDURE Put(VAR t: Table; x: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  IF t.used = LEN(t.block) THEN t.done := Take(t.done) + BYTES(t.block); t.used := 0 END;
+  FOR i := t.used TO t.used + t.width - 1 DO t.block[i] := x MOD 256; x := x DIV 256 END;
+  INC(t.used, t.width)
+END Put;
+
+PROCEDURE Entry(t: Table; index: INTEGER): INTEGER;
+VAR i, at, x: INTEGER;
+BEGIN
+  at := index * t.width; x := 0;
+  IF at < LEN(t.done) THEN FOR i := at + t.width - 1 TO at BY -1 DO x := LSL(x, 8) + t.done[i] END
+  ELSE at := at - LEN(t.done); FOR i := at + t.width - 1 TO at BY -1 DO x := LSL(x, 8) + t.block[i] END
+  END
+RETURN x
+END Entry;
+
+(* The same as Entry, in a frozen table. *)
+PROCEDURE FrozenEntry(table: BYTES; width, index: INTEGER): INTEGER;
+VAR i, x: INTEGER;
+BEGIN
+  x := 0; FOR i := index * width + width - 1 TO index * width BY -1 DO x := LSL(x, 8) + table[i] END
+RETURN x
+END FrozenEntry;
+
+(* All of it as one value. The table is empty afterwards. *)
+PROCEDURE FreezeTable(VAR t: Table): BYTES;
+VAR tail: BYTES;
+BEGIN tail := Frozen(t.block, t.used); t.used := 0
+RETURN Take(t.done) + tail
+END FreezeTable;
+
+(* ---- Buffers ---- *)
+
+PROCEDURE Size(b: Buffer): INTEGER;
+RETURN LEN(b.done) + b.used
+END Size;
+
+PROCEDURE Flush(VAR b: Buffer);
+BEGIN IF b.used > 0 THEN b.done := Take(b.done) + Frozen(b.block, b.used); b.used := 0 END
+END Flush;
+
+PROCEDURE Emit(VAR b: Buffer; x: INTEGER);
+BEGIN IF b.used = LEN(b.block) THEN Flush(b) END; b.block[b.used] := x; INC(b.used)
+END Emit;
+
+PROCEDURE EmitItem(VAR b: Buffer; item: I.Item);
+VAR head: I.Head; i, n: INTEGER;
+BEGIN I.PutItem(item, head, n); FOR i := 0 TO n - 1 DO Emit(b, head[i]) END
+END EmitItem;
+
+(* A part of data. *)
+PROCEDURE EmitPart(VAR b: Buffer; data: BYTES; start, count: INTEGER);
+VAR i, n: INTEGER;
+BEGIN
+  IF (count = LEN(data)) & (count > LEN(b.block)) THEN Flush(b); b.done := Take(b.done) + data
+  ELSE
+    WHILE count > 0 DO
+      IF b.used = LEN(b.block) THEN Flush(b) END;
+      n := LEN(b.block) - b.used; IF n > count THEN n := count END;
+      FOR i := 0 TO n - 1 DO b.block[b.used + i] := data[start + i] END; INC(b.used, n); INC(start, n); DEC(count, n)
+    END
+  END
+END EmitPart;
+
+PROCEDURE Written(b: Buffer): BYTES;
+VAR s: BYTES;
+BEGIN s := b.done; IF b.used > 0 THEN s := s + Frozen(b.block, b.used) END
+RETURN s
+END Written;
+
+(* A part of data, all of it without copying. *)
+PROCEDURE Slice(data: BYTES; start, count: INTEGER): BYTES;
+VAR b: Buffer; result: BYTES;
+BEGIN
+  IF count = LEN(data) THEN result := data ELSE EmitPart(b, data, start, count); Flush(b); result := Take(b.done) END
+RETURN result
+END Slice;
+
+(* ---- Stacks ---- *)
+
+PROCEDURE Push(VAR s: Stack; x: INTEGER);
+VAR more: Chunk;
+BEGIN
+  IF (s.top = NIL) OR (s.used = LEN(s.top.a)) THEN NEW(more); ASSERT(more # NIL); more.below := s.top; s.top := more; s.used := 0 END;
+  s.top.a[s.used] := x; INC(s.used)
+END Push;
+
+PROCEDURE Pop(VAR s: Stack): INTEGER;
+VAR x: INTEGER; empty: Chunk;
+BEGIN
+  DEC(s.used); x := s.top.a[s.used];
+  IF s.used = 0 THEN empty := s.top; s.top := empty.below; FREE(empty); IF s.top # NIL THEN s.used := LEN(s.top.a) END END
+RETURN x
+END Pop;
+
+PROCEDURE Clear(VAR s: Stack);
+VAR old: Chunk;
+BEGIN
+  WHILE s.top # NIL DO old := s.top; s.top := old.below; FREE(old) END; s.used := 0
+END Clear;
+
+(* ---- Bytes and texts ---- *)
+
+(* The UTF-8 of a text.
+   STOPGAP: Text.Encode of the stdlib 1.0.0 joins single characters and is slow for a long text. CBOR.Document has the same procedure. *)
+PROCEDURE Encoded(s: STRING): BYTES;
+VAR b: Buffer; block: ARRAY 4 OF BYTE; i, k, used: INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  FOR i := 0 TO LEN(s) - 1 DO
+    IF s[i] < 80X THEN Emit(b, ORD(s[i]))
+    ELSE used := 0; ASSERT(UTF8.Encode(block, used, ORD(s[i])) = UTF8.Ok); FOR k := 0 TO used - 1 DO Emit(b, block[k]) END
+    END
+  END;
+  Flush(b)
+RETURN Take(b.done)
+END Encoded;
+
+(* Whether a part is UTF-8. at is the offset of the first bad sequence otherwise. cut: more may follow, so that the part may end inside a
+   character. *)
+PROCEDURE IsText(data: BYTES; start, count: INTEGER; cut: BOOLEAN; VAR at: INTEGER): BOOLEAN;
+VAR block: ARRAY 1024 OF BYTE; piece: Bytes.Range; state: I.TextState; i, bad: INTEGER; good: BOOLEAN;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  good := TRUE;
+  WHILE good & (count > 0) DO
+    piece.count := count; IF count > LEN(block) THEN piece.count := LEN(block) END;
+    FOR i := 0 TO piece.count - 1 DO block[i] := data[start + i] END;
+    good := I.Feed(state, block, piece, ~cut & (piece.count = count), bad); IF ~good THEN at := start + bad END;
+    INC(start, piece.count); DEC(count, piece.count)
+  END
+RETURN good
+END IsText;
+
+(* The text of a part that is valid UTF-8. *)
+PROCEDURE Decoded(data: BYTES; start, count: INTEGER): STRING;
+VAR block: ARRAY 1024 OF BYTE; piece: Bytes.Range; result, more: STRING; i, at: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  WHILE count > 0 DO
+    piece.count := count;
+    IF count > LEN(block) THEN
+      piece.count := LEN(block);
+      WHILE data[start + piece.count] DIV 64 = 2 DO DEC(piece.count) END   (* not inside a character *)
+    END;
+    FOR i := 0 TO piece.count - 1 DO block[i] := data[start + i] END;
+    ASSERT(Strings.DecodeField(block, piece, more, at) = UTF8.Ok); result := TakeText(result) + more;
+    INC(start, piece.count); DEC(count, piece.count)
+  END
+RETURN result
+END Decoded;
+END MsgPack.Document.

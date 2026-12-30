@@ -1,0 +1,132 @@
+MODULE MsgPack;
+(* The event reader. It takes the input as it comes: a head is gathered in the Reader, and contents are given in the pieces in which they
+   arrive. So no caller needs room for a whole text, whose length only the sender knows.
+   What a head announces is checked against the limits before any of it has come, in this order: depth, items, payload, root.
+   A message is over root as soon as it must be, whatever comes: each item that was announced and has not begun takes one byte at least. *)
+IMPORT I := MsgPack.Internal, Bytes, U := Bits.U64;
+
+PROCEDURE Fail(VAR r: Reader; status, at: INTEGER): INTEGER;
+BEGIN r.state := Failed; r.errorAt := at
+RETURN status
+END Fail;
+
+(* There is no more input for what has begun. *)
+PROCEDURE Lack(VAR r: Reader; final: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN IF final THEN status := Fail(r, Truncated, r.consumed) ELSE status := NeedMore END
+RETURN status
+END Lack;
+
+(* An item ended, and with it each array and map whose last one it is. *)
+PROCEDURE ItemDone(VAR r: Reader; VAR ev: Event);
+VAR more: BOOLEAN;
+BEGIN
+  REPEAT
+    more := FALSE;
+    IF r.depth = 0 THEN ev.complete := TRUE; r.busy := FALSE; r.done := TRUE
+    ELSE DEC(r.frames[r.depth - 1], 2); IF r.frames[r.depth - 1] < 2 THEN DEC(r.depth); INC(ev.closed); more := TRUE END   (* LIMITS.md#fixed-by-the-standard *)
+    END
+  UNTIL ~more
+END ItemDone;
+
+(* How many bytes of the current message are allowed after the next more, if all items that were announced come. Below 0 if they cannot. *)
+PROCEDURE Room(r: Reader; more: INTEGER): INTEGER;
+RETURN r.limits.root - (r.consumed - r.start) - more - r.waiting
+END Room;
+
+(* Take bytes until the head is complete. *)
+PROCEDURE TakeHead(VAR r: Reader; data: ARRAY OF BYTE; VAR rest: Bytes.Range; final: BOOLEAN): INTEGER;
+VAR need, status: INTEGER;
+BEGIN
+  status := Ready; IF r.used = 0 THEN need := 1 ELSE need := I.HeadSize(r.head, r.used) END;
+  WHILE (r.used < need) & (status = Ready) DO
+    IF rest.count = 0 THEN
+      IF (r.used > 0) & (Room(r, need - r.used) < 0) THEN status := Fail(r, TooLarge, r.consumed - r.used) ELSE status := Lack(r, final) END
+    ELSE
+      IF ~r.busy THEN r.busy := TRUE; r.start := r.consumed; r.items := 1; r.waiting := 0
+      ELSIF r.used = 0 THEN DEC(r.waiting) END;
+      r.head[r.used] := data[rest.start]; INC(r.used); INC(rest.start); DEC(rest.count); INC(r.consumed);
+      need := I.HeadSize(r.head, r.used)
+    END
+  END
+RETURN status
+END TakeHead;
+
+(* Turn the complete head into r.event. *)
+PROCEDURE Begin(VAR r: Reader): INTEGER;
+VAR item: I.Item; e: Event; at, children, contents, status: INTEGER;
+BEGIN
+  at := r.consumed - r.used; children := 0; contents := 0; status := Ready;
+  IF ~I.Decode(r.head, item) THEN status := Fail(r, Malformed, at)
+  ELSE
+    IF item.kind = Array THEN children := item.arg ELSIF item.kind = Map THEN children := 2 * item.arg
+    ELSIF I.HasContents(item.kind) THEN contents := item.arg END;
+    IF ((item.kind = Array) OR (item.kind = Map)) & (r.depth = r.limits.depth) THEN status := Fail(r, TooDeep, at)
+    ELSIF children > r.limits.items - r.items THEN status := Fail(r, TooMany, at)
+    ELSIF (contents > r.limits.payload) OR (contents > Room(r, 0)) OR (children > Room(r, 0)) THEN status := Fail(r, TooLarge, at)
+    ELSE
+      e.kind := item.kind; e.arg := U.FromWord(item.arg); e.type := item.type; e.seconds := item.seconds; e.nanos := item.nanos;
+      e.offset := at; e.depth := r.depth; e.last := TRUE;
+      IF r.depth > 0 THEN e.key := ODD(r.frames[r.depth - 1]) & ~ODD(r.frames[r.depth - 1] DIV 2) END;
+      INC(r.items, children); INC(r.waiting, children); r.event := e; r.used := 0
+    END
+  END
+RETURN status
+END Begin;
+
+(* Give the next piece of the contents that r.event describes. *)
+PROCEDURE Piece(VAR r: Reader; data: ARRAY OF BYTE; VAR rest: Bytes.Range; final: BOOLEAN; VAR ev: Event): INTEGER;
+VAR e: Event; left, bad, status: INTEGER; good: BOOLEAN;
+BEGIN
+  e := r.event; status := Ready; left := U.ToWord(e.arg) - e.before; r.inside := TRUE;
+  e.payload.start := rest.start; e.payload.count := left; IF left > rest.count THEN e.payload.count := rest.count END;
+  e.last := e.payload.count = left;
+  IF (e.payload.count = 0) & ~e.last THEN status := Lack(r, final)
+  ELSE
+    good := TRUE; IF (e.kind = String) & ~(RawText IN r.limits.policy) THEN good := I.Feed(r.text, data, e.payload, e.last, bad) END;
+    IF ~good THEN status := Fail(r, InvalidUTF8, r.consumed + bad)
+    ELSE
+      INC(rest.start, e.payload.count); DEC(rest.count, e.payload.count); INC(r.consumed, e.payload.count);
+      r.inside := ~e.last; INC(r.event.before, e.payload.count);
+      IF e.last THEN ItemDone(r, e) END;
+      ev := e
+    END
+  END
+RETURN status
+END Piece;
+
+(** Read one event. The input that was not read yet is in data[rest.start], for rest.count bytes. `final` says that no more will come after it.
+
+    Ready: `ev` is the event, and `rest` begins after what was used. The input may be cut anywhere, also inside a number or a character.
+    NeedMore: all of `rest` was used, and the next event is not complete. Call again with the bytes that follow. Only if `final` is FALSE.
+    End: there is no more, and the last message is complete.
+    Every other status means that the input is refused: `ErrorAt` says where, and each further call gives InvalidState until a `Reset`.
+    InvalidRange, for a `rest` outside of `data`, changes nothing.
+    `ev` changes only on Ready. Nobody looks for a key that is there twice. MsgPack.Document does. *)
+PROCEDURE Next*(VAR r: Reader; data: ARRAY OF BYTE; VAR rest: Bytes.Range; final: BOOLEAN; VAR ev: Event): INTEGER;
+VAR status: INTEGER; e: Event; blank: I.TextState;
+BEGIN
+  IF r.state # Running THEN status := InvalidState
+  ELSIF ~Bytes.ValidRange(LEN(data), rest.start, rest.count) THEN status := InvalidRange
+  ELSIF r.inside THEN status := Piece(r, data, rest, final, ev)
+  ELSIF ~r.busy & (rest.count = 0) & final & (r.done OR (Sequence IN r.limits.policy)) THEN status := End
+  ELSIF r.done & ~r.busy & (rest.count > 0) & ~(Sequence IN r.limits.policy) THEN status := Fail(r, Trailing, r.consumed)
+  ELSE
+    status := TakeHead(r, data, rest, final);
+    IF status = Ready THEN status := Begin(r) END;
+    IF status = Ready THEN
+      e := r.event;
+      IF I.HasContents(e.kind) THEN r.text := blank; status := Piece(r, data, rest, final, ev)
+      ELSE
+        IF ((e.kind = Array) OR (e.kind = Map)) & (U.ToWord(e.arg) > 0) THEN
+          IF e.kind = Map THEN r.frames[r.depth] := 4 * U.ToWord(e.arg) + 1 ELSE r.frames[r.depth] := 2 * U.ToWord(e.arg) END;
+          INC(r.depth)
+        ELSE IF (e.kind = Array) OR (e.kind = Map) THEN e.closed := 1 END; ItemDone(r, e)
+        END;
+        ev := e
+      END
+    END
+  END
+RETURN status
+END Next;
+END MsgPack.

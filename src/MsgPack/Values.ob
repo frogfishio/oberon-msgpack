@@ -1,0 +1,43 @@
+MODULE MsgPack;
+(* What an event has, as a value. *)
+IMPORT SYSTEM, U := Bits.U64;
+
+(** The value of an Unsigned or Negative event. FALSE for every other kind, and for a value that does not fit in an INTEGER: `AsUInt64` has
+    it then. `value` is unchanged after FALSE. *)
+PROCEDURE AsInt*(ev: Event; VAR value: INTEGER): BOOLEAN;
+VAR k: INTEGER; ok: BOOLEAN;
+BEGIN
+  k := U.ToWord(ev.arg); ok := ((ev.kind = Unsigned) OR (ev.kind = Negative)) & (k >= 0);
+  IF ok THEN IF ev.kind = Unsigned THEN value := k ELSE value := -1 - k END END
+RETURN ok
+END AsInt;
+
+(** The value of an Unsigned event. FALSE for every other kind, and `value` is unchanged. *)
+PROCEDURE AsUInt64*(ev: Event; VAR value: UINT64): BOOLEAN;
+BEGIN IF ev.kind = Unsigned THEN value := ev.arg END
+RETURN ev.kind = Unsigned
+END AsUInt64;
+
+(** The value of a Float event, bit for bit, also NaN and infinity. FALSE for every other kind, also for an integer, and `value` is
+    unchanged. *)
+PROCEDURE AsReal*(ev: Event; VAR value: REAL): BOOLEAN;
+BEGIN IF ev.kind = Float THEN value := SYSTEM.VAL(REAL, ev.arg) END
+RETURN ev.kind = Float
+END AsReal;
+
+(** The value of a Boolean event. FALSE for every other kind, and `value` is unchanged. *)
+PROCEDURE AsBool*(ev: Event; VAR value: BOOLEAN): BOOLEAN;
+BEGIN IF ev.kind = Boolean THEN value := U.ToWord(ev.arg) = 1 END
+RETURN ev.kind = Boolean
+END AsBool;
+
+(** How many bytes a text, a byte string or an extension has in all its pieces, how many items an array has, or how many pairs a map has.
+    -1 for every other kind. *)
+PROCEDURE Length*(ev: Event): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := -1;
+  IF (ev.kind = String) OR (ev.kind = ByteString) OR (ev.kind = Extension) OR (ev.kind = Array) OR (ev.kind = Map) THEN n := U.ToWord(ev.arg) END
+RETURN n
+END Length;
+END MsgPack.

@@ -1,0 +1,227 @@
+MODULE Samples;
+(* Seeded values and messages, valid and damaged. *)
+IMPORT C := Codec, T := Twister;
+
+CONST Edges* = 27; Reals* = 22; Times* = 12;
+
+VAR
+  rnd: T.State;
+  edge*, real*, seconds*, nanos*: ARRAY 32 OF INTEGER; big*: ARRAY 32 OF BOOLEAN;
+  letter: ARRAY 13 OF INTEGER;       (* characters as their UTF-8 bytes *)
+
+PROCEDURE Seed*(seed: INTEGER);
+BEGIN T.Seed(rnd, seed)
+END Seed;
+
+PROCEDURE Pick*(count: INTEGER): INTEGER;
+BEGIN RETURN T.Range(rnd, 0, count)
+END Pick;
+
+(* The next 64 random bits. *)
+PROCEDURE Word(): INTEGER;
+VAR low: INTEGER;
+BEGIN low := T.Bits(rnd, 32)
+RETURN low + LSL(T.Bits(rnd, 32), 32)
+END Word;
+
+PROCEDURE RandomContents(v, count: INTEGER);
+VAR i, word: INTEGER;
+BEGIN FOR i := 0 TO count - 1 DO C.Keep(v, T.NextByte(rnd, i, count - i, word)) END
+END RandomContents;
+
+PROCEDURE Int*(value: INTEGER; big: BOOLEAN): INTEGER;
+VAR v: INTEGER;
+BEGIN v := C.New(C.Integer); C.Set(v, value, 0, big)
+RETURN v
+END Int;
+
+PROCEDURE Time*(s, n: INTEGER): INTEGER;
+VAR v: INTEGER;
+BEGIN v := C.New(C.Time); C.Set(v, s, n, FALSE)
+RETURN v
+END Time;
+
+(* A number from -2^63 to 2^64 - 1, shifted right by a random count. *)
+PROCEDURE AnyInt(): INTEGER;
+VAR word, high, shift: INTEGER; big: BOOLEAN;
+BEGIN
+  REPEAT word := Word(); high := T.Bits(rnd, 1) UNTIL (high = 0) OR (word >= 0);
+  (* The number is high * 2^64 + word - 2^63. *)
+  word := ORD(BITS(word) / {63}); big := high = 1; shift := Pick(64);
+  IF big & (shift > 0) THEN word := ASR(word, 1); word := ORD(BITS(word) * {0 .. 62}); DEC(shift); big := FALSE END
+RETURN Int(ASR(word, shift), big)
+END AnyInt;
+
+PROCEDURE Scalar*(): INTEGER;
+VAR v, k, i, c, size, count: INTEGER;
+BEGIN
+  CASE Pick(9) OF
+    0: v := C.New(C.Null)
+  | 1: v := C.New(C.Boolean); C.Set(v, ORD(T.Fraction(rnd) < 0.5), 0, FALSE)
+  | 2: k := Pick(Edges); v := Int(edge[k], big[k])
+  | 3: v := AnyInt()
+  | 4: v := C.New(C.Real); IF T.Fraction(rnd) < 0.5 THEN C.Set(v, real[Pick(Reals)], 0, FALSE) ELSE C.Set(v, Word(), 0, FALSE) END
+  | 5: v := C.New(C.Text); count := 0; CASE Pick(5) OF 0: | 1: count := 1 | 2: count := 5 | 3: count := 20 | 4: count := 33 END;
+       FOR i := 1 TO count DO
+         c := letter[Pick(13)]; size := 8; WHILE ASR(c, size) > 0 DO INC(size, 8) END;
+         WHILE size > 0 DO DEC(size, 8); C.Keep(v, ASR(c, size) MOD 256) END
+       END
+  | 6: v := C.New(C.Bytes); count := 0; CASE Pick(4) OF 0: | 1: count := 1 | 2: count := 7 | 3: count := 40 END; RandomContents(v, count)
+  | 7: IF T.Fraction(rnd) < 0.7 THEN k := Pick(Times); v := Time(seconds[k], nanos[k])
+       ELSE k := T.Bits(rnd, 32); k := k + LSL(T.Bits(rnd, 4), 32); v := Time(k, Pick(1000000000))
+       END
+  | 8: v := C.New(C.Extension);
+       CASE Pick(5) OF 0: k := 0 | 1: k := 1 | 2: k := 127 | 3: k := -2 | 4: k := -128 END; C.Set(v, k, 0, FALSE);
+       CASE Pick(10) OF 0: count := 0 | 1: count := 1 | 2: count := 2 | 3: count := 3 | 4: count := 4 | 5: count := 5 | 6: count := 8
+       | 7: count := 12 | 8: count := 16 | 9: count := 17 END;
+       RandomContents(v, count)
+  END
+RETURN v
+END Scalar;
+
+(* A value of at most so many levels, with fewer than most items in each. *)
+PROCEDURE Value*(depth, most: INTEGER): INTEGER;
+VAR v, i, k, count, last, key, keys: INTEGER; known: ARRAY 32 OF INTEGER; simple: BOOLEAN;
+BEGIN
+  simple := depth = 0; IF ~simple THEN simple := T.Fraction(rnd) < 0.4 END; last := -1;
+  IF simple THEN v := Scalar()
+  ELSIF T.Fraction(rnd) < 0.5 THEN
+    v := C.New(C.Array); count := Pick(most); FOR i := 1 TO count DO C.Append(v, Value(depth - 1, most), last) END
+  ELSE
+    v := C.New(C.Map); count := Pick(most); keys := 0;
+    FOR i := 1 TO count DO
+      IF (depth > 1) & (Pick(8) = 0) THEN key := Value(2, 3) ELSE key := Scalar() END;
+      k := 0; WHILE (k < keys) & ~C.Same(known[k], key) DO INC(k) END; IF k = keys THEN known[keys] := key; INC(keys) END
+    END;
+    FOR i := 0 TO keys - 1 DO C.Append(v, known[i], last); C.Append(v, Value(depth - 1, most), last) END
+  END
+RETURN v
+END Value;
+
+(* A size in one of all the forms that are wide enough. *)
+PROCEDURE LooseSize(VAR b: C.Buffer; n, fixed, most, marker, width: INTEGER);
+VAR widths, k, w: INTEGER;
+BEGIN
+  widths := 0; w := 4; WHILE (w >= width) & C.Fits(n, w) DO INC(widths); w := w DIV 2 END;
+  k := Pick(widths + ORD(n <= most)); IF n > most THEN INC(k) END;
+  IF k = 0 THEN C.Put(b, fixed + n)
+  ELSE
+    (* The narrowest form that fits comes first. *)
+    w := width; DEC(k); WHILE ~C.Fits(n, w) DO w := w * 2; INC(marker) END; WHILE k > 0 DO w := w * 2; INC(marker); DEC(k) END;
+    C.Put(b, marker); C.PutNumber(b, n, w)
+  END
+END LooseSize;
+
+(* The marker and type of an extension. *)
+PROCEDURE LooseExtension(VAR b: C.Buffer; type, size: INTEGER);
+VAR fixed, k, w, marker: INTEGER;
+BEGIN
+  fixed := C.FixedExtension(size); k := 3; IF size > 255 THEN DEC(k) END; IF size > 65535 THEN DEC(k) END;
+  k := Pick(k + ORD(fixed > 0)); IF fixed = 0 THEN INC(k) END;
+  IF k = 0 THEN C.Put(b, fixed)
+  ELSE
+    w := 1; marker := 0C7H; WHILE ~C.Fits(size, w) DO w := w * 2; INC(marker) END; WHILE k > 1 DO w := w * 2; INC(marker); DEC(k) END;
+    C.Put(b, marker); C.PutNumber(b, size, w)
+  END;
+  C.Put(b, type)
+END LooseExtension;
+
+(* An encoding in forms chosen among all that the format allows, which every reader must accept. *)
+PROCEDURE Loose*(v: INTEGER; VAR b: C.Buffer);
+VAR n, k, i, x, forms: INTEGER; form: ARRAY 9 OF INTEGER;
+
+  PROCEDURE Signed(n, width: INTEGER): BOOLEAN;
+  BEGIN RETURN (width = 8) OR (n >= -LSL(1, 8 * width - 1)) & (n < LSL(1, 8 * width - 1))
+  END Signed;
+
+BEGIN
+  n := C.node[v].int;
+  CASE C.node[v].kind OF
+    C.Null, C.Boolean: C.Encode(v, b)
+  | C.Integer:
+      forms := 1;
+      FOR i := 0 TO 3 DO
+        IF C.node[v].big & (i = 3) OR ~C.node[v].big & (n >= 0) & C.Fits(n, LSL(1, i)) THEN form[forms] := 0CCH + i; INC(forms) END
+      END;
+      FOR i := 0 TO 3 DO IF ~C.node[v].big & Signed(n, LSL(1, i)) THEN form[forms] := 0D0H + i; INC(forms) END END;
+      k := Pick(forms); IF k = 0 THEN C.Encode(v, b) ELSE C.Put(b, form[k]); C.PutNumber(b, n, LSL(1, form[k] MOD 4)) END
+  | C.Real: IF Pick(2) = 0 THEN C.Encode(v, b) ELSE C.Put(b, 0CBH); C.PutNumber(b, n, 8) END
+  | C.Text: LooseSize(b, C.node[v].size, 0A0H, 31, 0D9H, 1); C.PutContents(b, v)
+  | C.Bytes: LooseSize(b, C.node[v].size, 0, -1, 0C4H, 1); C.PutContents(b, v)
+  | C.Array, C.Map:
+      IF C.node[v].kind = C.Array THEN LooseSize(b, C.node[v].count, 90H, 15, 0DCH, 2)
+      ELSE LooseSize(b, C.node[v].count DIV 2, 80H, 15, 0DEH, 2)
+      END;
+      x := C.node[v].first; WHILE x >= 0 DO Loose(x, b); x := C.node[x].next END
+  | C.Extension: LooseExtension(b, n, C.node[v].size); C.PutContents(b, v)
+  | C.Time:
+      forms := 1; IF (n >= 0) & (n < LSL(1, 34)) THEN INC(forms); IF (n < LSL(1, 32)) & (C.node[v].nanos = 0) THEN INC(forms) END END;
+      k := Pick(forms);
+      IF k = 0 THEN LooseExtension(b, -1, 12); C.PutNumber(b, C.node[v].nanos, 4); C.PutNumber(b, n, 8)
+      ELSIF k = 1 THEN LooseExtension(b, -1, 8); C.PutNumber(b, LSL(C.node[v].nanos, 34) + n, 8)
+      ELSE LooseExtension(b, -1, 4); C.PutNumber(b, n, 4)
+      END
+  END
+END Loose;
+
+(* Take count bytes away at a place, as far as there are any, and put another count there. *)
+PROCEDURE Splice(VAR b: C.Buffer; at, away, more: INTEGER);
+VAR i, shift: INTEGER;
+BEGIN
+  IF at + away > b.n THEN away := b.n - at END; shift := more - away;
+  IF shift < 0 THEN FOR i := at + more TO b.n + shift - 1 DO b.at[i] := b.at[i - shift] END
+  ELSIF shift > 0 THEN FOR i := b.n - 1 TO at + away BY -1 DO b.at[i + shift] := b.at[i] END
+  END;
+  INC(b.n, shift)
+END Splice;
+
+(* One to three small mistakes. *)
+PROCEDURE Damage*(VAR b: C.Buffer);
+VAR times, k, at, i, count, word: INTEGER;
+BEGIN
+  times := T.Range(rnd, 1, 4);
+  WHILE times > 0 DO
+    k := Pick(5); at := Pick(b.n + 1);
+    CASE k OF
+      0: i := Pick(256); Splice(b, at, 1, 1); b.at[at] := i
+    | 1: Splice(b, at, T.Range(rnd, 1, 4), 0)
+    | 2: count := T.Range(rnd, 1, 4); Splice(b, at, 0, count); FOR i := 0 TO count - 1 DO b.at[at + i] := T.NextByte(rnd, i, count - i, word) END
+    | 3: i := T.Range(rnd, 0C0H, 0E0H); Splice(b, at, 1, 1); b.at[at] := i
+    | 4: IF at < b.n THEN b.at[at] := ORD(BITS(b.at[at]) / BITS(LSL(1, Pick(8)))) END
+    END;
+    DEC(times)
+  END
+END Damage;
+
+PROCEDURE Edge(i, value: INTEGER);
+BEGIN edge[i] := value
+END Edge;
+
+PROCEDURE At(i, s, n: INTEGER);
+BEGIN seconds[i] := s; nanos[i] := n
+END At;
+
+PROCEDURE SetUp;
+VAR least: INTEGER;
+BEGIN
+  least := ORD({63});
+  Edge(0, 0); Edge(1, 1); Edge(2, 127); Edge(3, 128); Edge(4, 255); Edge(5, 256); Edge(6, 65535); Edge(7, 65536);
+  Edge(8, 7FFFFFFFH); Edge(9, 80000000H); Edge(10, 0FFFFFFFFH); Edge(11, 100000000H); Edge(12, LSL(1, 53)); Edge(13, LSL(1, 53) + 1);
+  Edge(14, 7FFFFFFFFFFFFFFFH); Edge(15, least); big[15] := TRUE; Edge(16, -1); big[16] := TRUE;
+  Edge(17, -1); Edge(18, -32); Edge(19, -33); Edge(20, -128); Edge(21, -129); Edge(22, -32768); Edge(23, -32769);
+  Edge(24, -80000000H); Edge(25, -80000001H); Edge(26, least);
+  real[0] := 0; real[1] := least; real[2] := 3FF0000000000000H; real[3] := 3FB999999999999AH; real[4] := 7FF0000000000000H;
+  real[5] := ORD(BITS(7FF0000000000000H) + {63}); real[6] := 7FF8000000000000H; real[7] := 7FF0000020000000H; real[8] := 7FF0000000000001H;
+  real[9] := ORD(BITS(7FF8000000000123H) + {63}); real[10] := 1; real[11] := 0FFFFFFFFFFFFFH; real[12] := 36A0000000000000H;
+  real[13] := 3690000000000000H; real[14] := 380FFFFFC0000000H; real[15] := 380FFFFFE0000000H; real[16] := 3810000000000000H;
+  real[17] := 47EFFFFFE0000000H; real[18] := 47EFFFFFF0000000H; real[19] := 47F0000000000000H; real[20] := ORD(BITS(36A0000000000000H) + {63});
+  real[21] := 37F8000000000000H;
+  At(0, 0, 0); At(1, 1, 1); At(2, 0FFFFFFFFH, 0); At(3, 100000000H, 0); At(4, 3FFFFFFFFH, 999999999); At(5, 400000000H, 0);
+  At(6, 400000000H, 999999999); At(7, -1, 0); At(8, -1, 999999999); At(9, least, 0); At(10, 7FFFFFFFFFFFFFFFH, 999999999); At(11, 5, 999999999);
+  letter[0] := 61H; letter[1] := 62H; letter[2] := 20H; letter[3] := 7AH; letter[4] := 0; letter[5] := 0C3A9H; letter[6] := 0DFBFH;
+  letter[7] := 0E0A080H; letter[8] := 0E282ACH; letter[9] := 0EFBFBFH; letter[10] := 0F0908080H; letter[11] := 0F09F90B8H;
+  letter[12] := 0F48FBFBFH
+END SetUp;
+
+BEGIN SetUp
+END Samples.

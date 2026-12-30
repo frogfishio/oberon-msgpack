@@ -1,0 +1,57 @@
+MODULE MsgPack.Document;
+(* Documents in files. *)
+IMPORT C := MsgPack, Files := IO.Files, IO;
+
+(* The Error for a file that cannot be read or written, with a sentence that says why. `reason` is one of IO.Files. *)
+PROCEDURE FileFailed(path: STRING; reason: INTEGER; writing: BOOLEAN; VAR err: Error): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF writing THEN code := CannotWrite ELSE code := CannotRead END;
+  CASE reason OF
+    Files.Missing: IF writing THEN Refuse(err, code, NoFolder, -1) ELSE Refuse(err, FileMissing, C.Ok, -1) END
+  | Files.TooLarge: IF writing THEN Refuse(err, code, C.Ok, -1) ELSE Refuse(err, TooLarge, C.TooLarge, -1) END
+  | Files.NoMemory: Refuse(err, NoSpace, C.Ok, -1)
+  | Files.Denied: IF writing THEN Refuse(err, code, WriteDenied, -1) ELSE Refuse(err, code, ReadDenied, -1) END
+  | Files.IsDirectory: Refuse(err, code, IsDirectory, -1)
+  | Files.InvalidPath: Refuse(err, code, BadName, -1)
+  | Files.StorageFull: Refuse(err, code, DiskFull, -1)
+  ELSE Refuse(err, code, C.Ok, -1) END;
+  err.name := path
+RETURN err.code
+END FileFailed;
+
+(** Read a file as `LoadFile` does, but with your own limits. *)
+PROCEDURE LoadFileWithin*(path: STRING; limits: Limits; VAR doc: Value; VAR err: Error): INTEGER;
+VAR data: BYTES; report: Files.Report; status: INTEGER;
+BEGIN
+  status := ParseWithin(data, limits, doc, err);             (* without a byte, to check the limits before the file *)
+  IF status = InvalidRange THEN err.name := path
+  ELSIF Files.ReadAll(path, limits.bytes, data, report) = IO.Ok THEN status := ParseWithin(data, limits, doc, err); err.name := path
+  ELSE status := FileFailed(path, report.reason, FALSE, err) END
+RETURN status
+END LoadFileWithin;
+
+(** Read a file with one document, as `Parse` does.
+    FileMissing, CannotRead, or what `Parse` gives. `doc` changes only on Ok. `err` is always set. *)
+PROCEDURE LoadFile*(path: STRING; VAR doc: Value; VAR err: Error): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN LoadFileWithin(path, limits, doc, err)
+END LoadFile;
+
+(** Write a document to a file, in the shortest form as `Format` gives it. Another program sees the old file or the new one, never a
+    part, and a failure leaves the old one. InvalidState for a `doc` that nothing was read into. `err` is always set.
+
+    The file is a new one that takes the name of the old: only its owner can read and write it, whatever the rights of the old one were,
+    and also if that was read-only. If `path` is a link, the link is replaced, and the file that it pointed to stays as it is.
+    It is not promised to be on the disk if the power fails at once. *)
+PROCEDURE SaveFile*(path: STRING; doc: Value; VAR err: Error): INTEGER;
+VAR report: Files.Report; status: INTEGER;
+BEGIN
+  Refuse(err, Ok, C.Ok, -1); status := Ok;
+  IF doc.kind = None THEN Refuse(err, InvalidState, IsNone, -1); status := InvalidState
+  ELSIF Files.Replace(path, Format(doc), report) # IO.Ok THEN status := FileFailed(path, report.reason, TRUE, err) END;
+  err.name := path
+RETURN status
+END SaveFile;
+END MsgPack.Document.

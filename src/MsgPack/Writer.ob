@@ -1,0 +1,153 @@
+MODULE MsgPack;
+(* Each call appends one whole item, or the beginning of one, or changes nothing. The writer keeps no state, so nobody counts the items of
+   an array: the Builder of MsgPack.Document does. *)
+IMPORT SYSTEM, I := MsgPack.Internal, Bytes, U := Bits.U64, UTF8 := Text.UTF8;
+
+(* Append a head, and the bytes src[part] after it. *)
+PROCEDURE Append(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; item: I.Item; src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR head: I.Head; n, status: INTEGER;
+BEGIN
+  I.PutItem(item, head, n); status := Ok;
+  IF (used < 0) OR (used > LEN(dst)) THEN status := InvalidRange
+  ELSIF part.count > LEN(dst) - used - n THEN status := NoSpace
+  ELSE ASSERT(Bytes.Copy(head, 0, n, dst, used) & Bytes.Copy(src, part.start, part.count, dst, used + n)); INC(used, n + part.count)
+  END
+RETURN status
+END Append;
+
+PROCEDURE Alone(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; kind, arg: INTEGER): INTEGER;
+VAR item: I.Item; none: ARRAY 1 OF BYTE; nothing: Bytes.Range;
+BEGIN item.kind := kind; item.arg := arg
+RETURN Append(dst, used, item, none, nothing)
+END Alone;
+
+PROCEDURE IsSize(n: INTEGER): BOOLEAN;
+RETURN (n >= 0) & (n <= I.MaxSize)
+END IsSize;
+
+(** Append null. *)
+PROCEDURE WriteNull*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+BEGIN RETURN Alone(dst, used, Null, 0)
+END WriteNull;
+
+(** Append false or true. *)
+PROCEDURE WriteBool*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: BOOLEAN): INTEGER;
+BEGIN RETURN Alone(dst, used, Boolean, ORD(value))
+END WriteBool;
+
+(** Append an integer. *)
+PROCEDURE WriteInt*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: INTEGER): INTEGER;
+VAR item: I.Item;
+BEGIN I.SetInt(item, value)
+RETURN Alone(dst, used, item.kind, item.arg)
+END WriteInt;
+
+(** Append an unsigned integer, up to 18446744073709551615. *)
+PROCEDURE WriteUInt64*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: UINT64): INTEGER;
+BEGIN RETURN Alone(dst, used, Unsigned, U.ToWord(value))
+END WriteUInt64;
+
+(** Append a float, bit for bit, also NaN and infinity: in 32 bits if they hold exactly the same value, and otherwise in 64. *)
+PROCEDURE WriteReal*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: REAL): INTEGER;
+BEGIN RETURN Alone(dst, used, Float, U.ToWord(SYSTEM.VAL(UINT64, value)))
+END WriteReal;
+
+(** Append the bytes src[part] as a text. InvalidUTF8 if they are not UTF-8. `src` must be another array than `dst`. *)
+PROCEDURE WriteText*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR item: I.Item; at, status: INTEGER;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), part.start, part.count) THEN status := InvalidRange
+  ELSIF ~IsSize(part.count) THEN status := InvalidValue
+  ELSIF UTF8.Validate(src, part, at) # UTF8.Ok THEN status := InvalidUTF8
+  ELSE item.kind := String; item.arg := part.count; status := Append(dst, used, item, src, part)
+  END
+RETURN status
+END WriteText;
+
+(** Append the bytes src[part] as a byte string. `src` must be another array than `dst`. *)
+PROCEDURE WriteBytes*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR item: I.Item; status: INTEGER;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), part.start, part.count) THEN status := InvalidRange
+  ELSIF ~IsSize(part.count) THEN status := InvalidValue
+  ELSE item.kind := ByteString; item.arg := part.count; status := Append(dst, used, item, src, part)
+  END
+RETURN status
+END WriteBytes;
+
+(** Append a moment: seconds since 1970, which can be below 0, and the 0 to 999999999 nanoseconds after them. InvalidValue for other
+    nanoseconds. *)
+PROCEDURE WriteTimestamp*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; seconds, nanos: INTEGER): INTEGER;
+VAR item: I.Item; none: ARRAY 1 OF BYTE; nothing: Bytes.Range; status: INTEGER;
+BEGIN
+  IF (nanos < 0) OR (nanos > I.MaxNanos) THEN status := InvalidValue
+  ELSE item.kind := Timestamp; item.seconds := seconds; item.nanos := nanos; status := Append(dst, used, item, none, nothing)
+  END
+RETURN status
+END WriteTimestamp;
+
+PROCEDURE IsType(type: INTEGER): BOOLEAN;
+RETURN (type >= I.FirstType) & (type <= I.LastType) & (type # I.TimeType)
+END IsType;
+
+(** Append the bytes src[part] as an extension. Your own types are 0 to 127. The specification keeps -128 to -2 for itself, and they are
+    written too. InvalidValue for every other type, also for -1: that is `WriteTimestamp`. `src` must be another array than `dst`. *)
+PROCEDURE WriteExtension*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; type: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR item: I.Item; status: INTEGER;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), part.start, part.count) THEN status := InvalidRange
+  ELSIF ~IsSize(part.count) OR ~IsType(type) THEN status := InvalidValue
+  ELSE item.kind := Extension; item.type := type; item.arg := part.count; status := Append(dst, used, item, src, part)
+  END
+RETURN status
+END WriteExtension;
+
+(** Append the beginning of an array of `count` items. Then append the items; nothing ends it, and nobody counts them. InvalidValue for a
+    count below 0 or over 4294967295. *)
+PROCEDURE WriteArray*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; count: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN IF IsSize(count) THEN status := Alone(dst, used, Array, count) ELSE status := InvalidValue END
+RETURN status
+END WriteArray;
+
+(** Append the beginning of a map of so many `pairs`. Then append for each a key and a value; nothing ends it, and nobody counts them.
+    InvalidValue for a number below 0 or over 4294967295. *)
+PROCEDURE WriteMap*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; pairs: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN IF IsSize(pairs) THEN status := Alone(dst, used, Map, pairs) ELSE status := InvalidValue END
+RETURN status
+END WriteMap;
+
+(** Append the beginning of a text or byte string of `size` bytes, for contents that you do not have in one piece. `kind` is String or
+    ByteString. Then append the bytes, for example with `WriteRaw`; nobody counts them or checks that they are UTF-8. InvalidValue for
+    another kind, and for a size below 0 or over 4294967295. *)
+PROCEDURE WriteHead*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; kind, size: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF IsSize(size) & ((kind = String) OR (kind = ByteString)) THEN status := Alone(dst, used, kind, size) ELSE status := InvalidValue END
+RETURN status
+END WriteHead;
+
+(** The same for an extension of `size` bytes. The types are those of `WriteExtension`. *)
+PROCEDURE WriteExtensionHead*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; type, size: INTEGER): INTEGER;
+VAR item: I.Item; none: ARRAY 1 OF BYTE; nothing: Bytes.Range; status: INTEGER;
+BEGIN
+  IF ~IsSize(size) OR ~IsType(type) THEN status := InvalidValue
+  ELSE item.kind := Extension; item.type := type; item.arg := size; status := Append(dst, used, item, none, nothing)
+  END
+RETURN status
+END WriteExtensionHead;
+
+(** Append bytes as they are: contents after a head, or a value that is MessagePack already. Nobody checks them. `src` must be another array
+    than `dst`. *)
+PROCEDURE WriteRaw*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Ok;
+  IF ~Bytes.ValidRange(LEN(src), part.start, part.count) OR (used < 0) OR (used > LEN(dst)) THEN status := InvalidRange
+  ELSIF part.count > LEN(dst) - used THEN status := NoSpace
+  ELSE ASSERT(Bytes.Copy(src, part.start, part.count, dst, used)); INC(used, part.count)
+  END
+RETURN status
+END WriteRaw;
+END MsgPack.

@@ -1,0 +1,205 @@
+MODULE Main;
+(* Compare the library with the codec of tests/oracle on seeded messages, in both directions:
+     differential [SEED [ROUNDS]]
+   Each round has a few valid values in any of the legal forms, the same ones damaged, a part of them and random bytes. The library reads
+   each with MsgPack.Document and, in pieces, with MsgPack. What it understood, its status and the offset must be those of the codec.
+   What it writes again must be the codec's shortest encoding, byte for byte. *)
+IMPORT SYSTEM, D := MsgPack.Document, M := MsgPack, C := Codec, S := Samples, Bytes, Managed := Bytes.Managed, U := Bits.U64,
+  Out := IO.Console, P := Process, Text;
+
+VAR
+  data, shown, again, wanted, short: C.Buffer;
+  wantStatus, wantAt: INTEGER;
+  open: ARRAY C.MaxDepth OF BOOLEAN; depth: INTEGER;
+  tally: ARRAY 2, 32 OF INTEGER;
+
+PROCEDURE Contents(VAR s: C.Buffer; data: BYTES);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(data) - 1 DO C.Hex(s, data[i], 2) END; C.Put(s, ORD("."))
+END Contents;
+
+PROCEDURE Real(VAR s: C.Buffer; x: REAL);
+BEGIN C.Put(s, ORD("r")); C.Hex(s, U.ToWord(SYSTEM.VAL(UINT64, x)), 16)
+END Real;
+
+PROCEDURE Dump(VAR s: C.Buffer; v: D.Value);
+VAR truth, map: BOOLEAN; int, nanos, i: INTEGER; word: UINT64; real: REAL; text: STRING; data: BYTES; key, x: D.Value;
+BEGIN
+  CASE D.Kind(v) OF
+    D.Null: C.Put(s, ORD("n"))
+  | D.Boolean: ASSERT(D.GetBool(v, "", truth) = D.Ok); IF truth THEN C.Put(s, ORD("T")) ELSE C.Put(s, ORD("F")) END
+  | D.Integer:
+      IF D.GetInt(v, "", int) = D.Ok THEN C.Put(s, ORD("i")); C.Hex(s, int, 16)
+      ELSE ASSERT(D.GetUInt64(v, "", word) = D.Ok); C.Put(s, ORD("u")); C.Hex(s, U.ToWord(word), 16)
+      END
+  | D.Float: ASSERT(D.GetReal(v, "", real) = D.Ok); Real(s, real)
+  | D.String: ASSERT(D.GetText(v, "", text) = D.Ok); C.Put(s, ORD("s")); Contents(s, Text.Encode(text))
+  | D.ByteString: ASSERT(D.GetBytes(v, "", data) = D.Ok); C.Put(s, ORD("y")); Contents(s, data)
+  | D.Timestamp: ASSERT(D.GetTimestamp(v, "", int, nanos) = D.Ok); C.Put(s, ORD("t")); C.Hex(s, int, 16); C.Hex(s, nanos, 16)
+  | D.Extension: ASSERT(D.GetExtension(v, "", int, data) = D.Ok); C.Put(s, ORD("x")); C.Hex(s, int, 2); Contents(s, data)
+  | D.Array, D.Map:
+      map := D.Kind(v) = D.Map; i := 0; IF map THEN C.Put(s, ORD("{")) ELSE C.Put(s, ORD("[")) END;
+      WHILE D.Next(v, i, x) DO IF D.KeyValue(x, key) THEN C.Put(s, ORD("k")); Dump(s, key) END; Dump(s, x) END;
+      IF map THEN C.Put(s, ORD("}")) ELSE C.Put(s, ORD("]")) END
+  END
+END Dump;
+
+PROCEDURE Event(VAR s: C.Buffer; src: ARRAY OF BYTE; e: M.Event);
+VAR i, x: INTEGER; word: UINT64; real: REAL; truth: BOOLEAN;
+BEGIN
+  IF e.key & (e.before = 0) THEN C.Put(s, ORD("k")) END;
+  CASE e.kind OF
+    M.Null: C.Put(s, ORD("n"))
+  | M.Boolean: ASSERT(M.AsBool(e, truth)); IF truth THEN C.Put(s, ORD("T")) ELSE C.Put(s, ORD("F")) END
+  | M.Unsigned, M.Negative:
+      IF M.AsInt(e, x) THEN C.Put(s, ORD("i")); C.Hex(s, x, 16) ELSE ASSERT(M.AsUInt64(e, word)); C.Put(s, ORD("u")); C.Hex(s, U.ToWord(word), 16) END
+  | M.Float: ASSERT(M.AsReal(e, real)); Real(s, real)
+  | M.Timestamp: C.Put(s, ORD("t")); C.Hex(s, e.seconds, 16); C.Hex(s, e.nanos, 16)
+  | M.Array, M.Map: open[depth] := e.kind = M.Map; IF open[depth] THEN C.Put(s, ORD("{")) ELSE C.Put(s, ORD("[")) END; INC(depth)
+  | M.String, M.ByteString, M.Extension:
+      IF e.before = 0 THEN
+        IF e.kind = M.String THEN C.Put(s, ORD("s")) ELSIF e.kind = M.ByteString THEN C.Put(s, ORD("y")) ELSE C.Put(s, ORD("x")); C.Hex(s, e.type, 2) END
+      END;
+      FOR i := e.payload.start TO e.payload.start + e.payload.count - 1 DO C.Hex(s, src[i], 2) END;
+      IF e.last THEN C.Put(s, ORD(".")) END
+  END;
+  FOR i := 1 TO e.closed DO DEC(depth); IF open[depth] THEN C.Put(s, ORD("}")) ELSE C.Put(s, ORD("]")) END END
+END Event;
+
+(* ---- what the codec says ---- *)
+
+(* Read values until something else than Ok happens. *)
+PROCEDURE Want(events: BOOLEAN);
+VAR at, v, end, keys, keyAt: INTEGER;
+BEGIN
+  at := 0; wantStatus := C.Ok; wantAt := -1; wanted.n := 0; short.n := 0;
+  WHILE (wantStatus = C.Ok) & (at < data.n) DO
+    C.Clear;
+    IF events THEN C.Decode(data, at, v, wantStatus, wantAt, end, keys, keyAt) ELSE C.Judge(data, at, FALSE, v, wantStatus, wantAt, end) END;
+    IF wantStatus = C.Ok THEN C.Dump(v, wanted); C.Encode(v, short); at := end END
+  END;
+  IF wantStatus = C.Ok THEN wantStatus := C.Done; wantAt := -1 END
+END Want;
+
+PROCEDURE Starts(a, b: C.Buffer): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; IF a.n >= b.n THEN WHILE (i < b.n) & (a.at[i] = b.at[i]) DO INC(i) END END
+RETURN i = b.n
+END Starts;
+
+PROCEDURE Check(way, status, at: INTEGER);
+VAR ok: BOOLEAN; i, count, want: INTEGER; hex: STRING;
+BEGIN
+  want := wantStatus;
+  IF way = 0 THEN                                    (* the document module has one name for some of them *)
+    IF (want = C.Truncated) OR (want = C.Corrupt) THEN want := D.Syntax ELSIF (want = C.TooDeep) OR (want = C.TooMany) THEN want := D.TooLarge END
+  END;
+  ok := (status = want) & (at = wantAt) & Starts(shown, wanted);
+  (* The reader also gives the events before a failure. *)
+  IF (way = 0) OR (status = C.Done) THEN ok := ok & (shown.n = wanted.n) END;
+  IF ~ok THEN
+    hex := ""; count := data.n; IF count > 2000 THEN count := 2000 END;
+    FOR i := 0 TO count - 1 DO hex := hex + Text.FromInt(data.at[i]) + " " END;
+    ASSERT(Out.PrintLine("bytes " + hex + ": status " + Text.FromInt(status) + " at " + Text.FromInt(at) + ", expected "
+      + Text.FromInt(want) + " at " + Text.FromInt(wantAt)) = 0)
+  END;
+  ASSERT(ok); INC(tally[way, status])
+END Check;
+
+(* ---- what the library says ---- *)
+
+(* The key of x, as it came. *)
+PROCEDURE AddKeyOf(VAR b: D.Builder; x: D.Value);
+VAR key: D.Value;
+BEGIN ASSERT(D.KeyValue(x, key)); D.AddKeyValue(b, key)
+END AddKeyOf;
+
+PROCEDURE Whole;
+VAR v, x: D.Value; b: D.Builder; all, message: BYTES; at, status, i: INTEGER; err: D.Error; limits: D.Limits;
+BEGIN
+  D.Defaults(limits); limits.depth := C.MaxDepth; limits.entries := C.MaxItems; limits.bytes := C.MaxSize;
+  ASSERT(Managed.Freeze(data.at, data.n, all) = Managed.Ok); shown.n := 0; again.n := 0; at := 0; status := D.Ok; err.offset := -1;
+  WHILE (status = D.Ok) & (at < data.n) DO
+    status := D.ParseNextWithin(all, limits, at, v, err);
+    IF status = D.Ok THEN
+      Dump(shown, v); message := D.Format(v); FOR i := 0 TO LEN(message) - 1 DO C.Put(again, message[i]) END;
+      (* One more way to the same bytes: its items put into a new array or map. *)
+      IF (D.Kind(v) = D.Array) OR (D.Kind(v) = D.Map) THEN
+        IF D.Kind(v) = D.Map THEN D.BeginMap(b) ELSE D.BeginArray(b) END; i := 0;
+        WHILE D.Next(v, i, x) DO ASSERT(D.Get(v, D.Path(x), x) = D.Ok); IF D.Kind(v) = D.Map THEN AddKeyOf(b, x) END; D.AddValue(b, x) END;
+        IF D.Kind(v) = D.Map THEN D.EndMap(b) ELSE D.EndArray(b) END; ASSERT((D.FinishValue(b, x, err) = D.Ok) & (D.Format(x) = message))
+      END
+    END
+  END;
+  IF status = D.Ok THEN status := C.Done END;
+  Want(FALSE); Check(0, status, err.offset); ASSERT((again.n = short.n) & Starts(again, short))
+END Whole;
+
+PROCEDURE Pieces(size: INTEGER);
+VAR r: M.Reader; e: M.Event; limits: M.Limits; chunk: ARRAY 100 OF BYTE; input: Bytes.Range; from, i, status: INTEGER;
+BEGIN
+  limits.depth := C.MaxDepth; limits.items := C.MaxItems; limits.payload := C.MaxSize; limits.root := C.MaxSize; limits.policy := {M.Sequence};
+  ASSERT(M.Reset(r, limits)); status := M.NeedMore; from := 0; shown.n := 0; depth := 0;
+  WHILE status = M.NeedMore DO
+    input.start := 0; input.count := data.n - from; IF input.count > size THEN input.count := size END;
+    FOR i := 0 TO input.count - 1 DO chunk[i] := data.at[from + i] END; INC(from, input.count);
+    REPEAT status := M.Next(r, chunk, input, from = data.n, e); IF status = M.Ready THEN Event(shown, chunk, e) END UNTIL status # M.Ready
+  END;
+  Want(TRUE); Check(1, status, M.ErrorAt(r))
+END Pieces;
+
+PROCEDURE Both;
+BEGIN Whole; Pieces(1 + S.Pick(100))
+END Both;
+
+(* ---- the messages ---- *)
+
+(* A message of one to four values, of different depth and width. *)
+PROCEDURE Message;
+VAR i, count, v: INTEGER;
+BEGIN
+  data.n := 0; count := S.Pick(4); IF count = 0 THEN count := 1 ELSIF count = 3 THEN count := 4 END;
+  FOR i := 1 TO count DO
+    C.Clear; CASE S.Pick(4) OF 0: v := S.Value(0, 0) | 1: v := S.Value(2, 30) | 2: v := S.Value(3, 8) | 3: v := S.Value(6, 4) END;
+    S.Loose(v, data)
+  END
+END Message;
+
+(* A text, bytes, an extension, an array or a map around a limit of the lengths. *)
+PROCEDURE Long;
+VAR n, v, i, last: INTEGER;
+BEGIN
+  C.Clear; last := -1;
+  CASE S.Pick(5) OF 0: n := 255 | 1: n := 256 | 2: n := 65535 | 3: n := 65536 | 4: n := 70000 END;
+  CASE S.Pick(5) OF
+    0: v := C.New(C.Text); FOR i := 1 TO n DO C.Keep(v, ORD("x")) END
+  | 1: v := C.New(C.Bytes); FOR i := 1 TO n DO C.Keep(v, 0) END
+  | 2: v := C.New(C.Extension); C.Set(v, 3, 0, FALSE); FOR i := 1 TO n DO C.Keep(v, 0) END
+  | 3: v := C.New(C.Array); FOR i := 1 TO n DO C.Append(v, C.New(C.Null), last) END
+  | 4: v := C.New(C.Map); FOR i := 0 TO n - 1 DO C.Append(v, S.Int(i * 7919 MOD n, FALSE), last); C.Append(v, C.New(C.Null), last) END
+  END;
+  data.n := 0; C.Encode(v, data)
+END Long;
+
+PROCEDURE main(): INTEGER;
+VAR seed, rounds, i, k, size, at, way, status: INTEGER; text, line: STRING;
+BEGIN
+  seed := 1; rounds := 2000;
+  IF P.ArgumentCount() > 0 THEN ASSERT((P.Argument(0, text) = P.Ok) & (Text.ParseInt(text, seed, at) = 0)) END;
+  IF P.ArgumentCount() > 1 THEN ASSERT((P.Argument(1, text) = P.Ok) & (Text.ParseInt(text, rounds, at) = 0)) END;
+  S.Seed(seed);
+  FOR i := 0 TO rounds - 1 DO
+    Message; Both; size := data.n; data.n := S.Pick(size + 1); Both; data.n := size; S.Damage(data); Both;
+    data.n := S.Pick(40); FOR k := 0 TO data.n - 1 DO data.at[k] := S.Pick(256) END; Both;
+    IF i MOD 200 = 0 THEN Long; Both END
+  END;
+  line := "seed " + Text.FromInt(seed) + ", ";
+  FOR way := 0 TO 1 DO
+    IF way = 0 THEN line := line + "whole:" ELSE line := line + "; pieces:" END;
+    FOR status := 0 TO 31 DO
+      IF tally[way, status] > 0 THEN line := line + " status " + Text.FromInt(status) + " " + Text.FromInt(tally[way, status]) + " times," END
+    END
+  END;
+  ASSERT(Out.PrintLine(line) = 0)
+RETURN 0 END main;
+END Main.

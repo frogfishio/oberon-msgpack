@@ -1,0 +1,508 @@
+MODULE Main;
+(* MsgPack.Document against the cases of tests/oracle and against what is written out here by hand. It changes to the folder that it is in
+   for nothing but its own files, which have names that begin with "msgpack-test". *)
+IMPORT SYSTEM, Cases, S := Show, D := MsgPack.Document, Text, U := Bits.U64, Bytes, Files := IO.Files, Out := IO.Console, IO;
+
+(* A document from hexadecimal digits. *)
+PROCEDURE Doc(hex: STRING; VAR doc: D.Value);
+VAR err: D.Error;
+BEGIN ASSERT(D.Parse(S.X(hex), doc, err) = D.Ok)
+END Doc;
+
+PROCEDURE Raw(hex: STRING; VAR doc: D.Value);
+VAR err: D.Error; limits: D.Limits;
+BEGIN D.Defaults(limits); limits.rawText := TRUE; ASSERT(D.ParseWithin(S.X(hex), limits, doc, err) = D.Ok)
+END Raw;
+
+(* Whether two texts are equal. It prints them if they are not. *)
+PROCEDURE Same(found, wanted: STRING): BOOLEAN;
+BEGIN IF found # wanted THEN ASSERT(Out.PrintLine("found:  " + found + "\nwanted: " + wanted) = IO.Ok) END
+RETURN found = wanted
+END Same;
+
+PROCEDURE Source(v: D.Value): STRING;
+VAR data: BYTES;
+BEGIN ASSERT(D.GetSource(v, "", data) = D.Ok)
+RETURN S.H(data)
+END Source;
+
+PROCEDURE Part(data: BYTES; count: INTEGER): BYTES;
+VAR s: STRING;
+BEGIN ASSERT(Text.Substr(S.H(data), 0, 2 * count, s))
+RETURN S.X(s)
+END Part;
+
+PROCEDURE Items(v: D.Value; path: STRING): INTEGER;
+VAR x: D.Value;
+BEGIN ASSERT(D.Get(v, path, x) = D.Ok)
+RETURN D.Count(x)
+END Items;
+
+PROCEDURE Zeros(count: INTEGER): BYTES;
+VAR s: BYTES; one: ARRAY 1 OF BYTE;
+BEGIN IF count = 1 THEN s := BYTES(one) ELSIF count > 1 THEN s := Zeros(count DIV 2); s := s + s; IF ODD(count) THEN s := s + BYTES(one) END END
+RETURN s
+END Zeros;
+
+
+(* ---- the cases ---- *)
+
+(* The value at each path is found again by it, and in the input at its place. *)
+PROCEDURE Paths(root, v: D.Value; input: STRING);
+VAR i: INTEGER; x, again, key: D.Value; source, part: STRING;
+BEGIN
+  i := 0;
+  WHILE D.Next(v, i, x) DO
+    ASSERT(D.Get(root, D.Path(x), again) = D.Ok); ASSERT((D.Path(again) = D.Path(x)) & (D.Offset(again) = D.Offset(x)));
+    source := Source(x);
+    IF D.KeyValue(x, key) THEN ASSERT((D.Path(key) = "") & ~D.KeyValue(key, again) & (D.Offset(key) = D.Offset(x))); source := Source(key) + source END;
+    ASSERT(Text.Substr(input, 2 * D.Offset(x), LEN(source), part) & (part = source));
+    Paths(root, x, input)
+  END
+END Paths;
+
+(* What the codec calls by one name each, as this module says it. *)
+PROCEDURE Code(status: INTEGER): INTEGER;
+BEGIN IF status IN {22, 23, 29} THEN status := D.Syntax ELSIF status IN {25, 26} THEN status := D.TooLarge END
+RETURN status
+END Code;
+
+PROCEDURE AllCases;
+VAR at, i, k, place, status, errorAt: INTEGER; data, shortest, message: BYTES; dump, same: STRING; v, w: D.Value; b: D.Builder; err: D.Error; limits: D.Limits;
+
+  PROCEDURE Token(): STRING;
+  VAR part: Bytes.Range; s: STRING; errorAt: INTEGER;
+  BEGIN
+    part.start := at; WHILE (Cases.All[at] # 32) & (Cases.All[at] # 10) DO INC(at) END;
+    part.count := at - part.start; INC(at); ASSERT(Text.DecodeField(Cases.All, part, s, errorAt) = 0); IF s = "-" THEN s := "" END
+  RETURN s
+  END Token;
+
+  PROCEDURE Number(): INTEGER;
+  VAR x, errorAt: INTEGER;
+  BEGIN ASSERT(Text.ParseInt(Token(), x, errorAt) = 0)
+  RETURN x
+  END Number;
+
+BEGIN
+  D.Defaults(limits); limits.depth := 64; limits.entries := 100000H; limits.bytes := 1000000H;
+  FOR i := 1 TO Cases.Count DO
+    data := S.X(Token()); same := Token(); IF same = "=" THEN shortest := data ELSE shortest := S.X(same) END;
+    dump := Token(); ASSERT((Number() >= 0) & (Number() >= -1)); status := Number(); errorAt := Number(); Doc("07", v);
+    ASSERT(D.ParseWithin(data, limits, v, err) = Code(status)); ASSERT(err.offset = errorAt); ASSERT(err.cut = (status = 22));
+    ASSERT(LEN(D.Explain(err)) > 5);
+    IF status = 0 THEN
+      ASSERT(S.Line(v) = dump); ASSERT(D.Format(v) = shortest); ASSERT(Source(v) = S.H(data)); Paths(v, v, S.H(data));
+      S.Rebuild(b, v); ASSERT(D.Finish(b, message, err) = D.Ok); ASSERT(message = shortest);
+      (* with an index of twice the width *)
+      limits.bytes := 80000000H; ASSERT(D.ParseWithin(data, limits, w, err) = D.Ok); ASSERT((S.Line(w) = dump) & (D.Format(w) = shortest)); Paths(w, w, S.H(data));
+      limits.bytes := 1000000H;
+      place := 0; ASSERT(D.ParseNextWithin(data + S.X("c1"), limits, place, w, err) = D.Ok); ASSERT((place = LEN(data)) & (D.Format(w) = shortest));
+      IF LEN(data) <= 64 THEN
+        FOR k := 0 TO LEN(data) - 1 DO ASSERT((D.Parse(Part(data, k), w, err) = D.Syntax) & err.cut & (err.offset = k)) END
+      END;
+      (* It fits if the limit is its size, and as long as it can fit no part of it is refused. *)
+      limits.bytes := LEN(data); ASSERT(D.ParseWithin(data, limits, w, err) = D.Ok);
+      IF LEN(data) <= 64 THEN FOR k := 0 TO LEN(data) - 1 DO ASSERT((D.ParseWithin(Part(data, k), limits, w, err) = D.Syntax) & err.cut) END END;
+      IF LEN(data) > 1 THEN limits.bytes := LEN(data) - 1; ASSERT((D.ParseWithin(data, limits, w, err) = D.TooLarge) & ~err.cut) END;
+      limits.bytes := 1000000H
+    ELSE ASSERT(D.IntOr(v, "", 0) = 7)          (* v is unchanged *)
+    END
+  END;
+  ASSERT(at = LEN(Cases.All))
+END AllCases;
+
+(* ---- reading by path ---- *)
+
+(* The status of each typed call on the value at path, one letter each: o Ok, m Missing, w WrongType, v Overflow, u InvalidUTF8, p InvalidPath.
+   A call that fails must leave its variable alone. *)
+PROCEDURE Probe(v: D.Value; path: STRING): STRING;
+VAR truth: BOOLEAN; int, nanos, status: INTEGER; word: UINT64; real: REAL; text, all: STRING; data: BYTES; x: D.Value;
+
+  PROCEDURE Note(changed: BOOLEAN);
+  BEGIN
+    ASSERT((status = D.Ok) OR ~changed);
+    CASE status OF
+      D.Ok: all := all + "o" | D.Missing: all := all + "m" | D.WrongType: all := all + "w" | D.Overflow: all := all + "v"
+    | D.InvalidUTF8: all := all + "u" | D.InvalidPath: all := all + "p"
+    END
+  END Note;
+
+BEGIN
+  int := 77; nanos := 78; real := 7.5; text := "old"; data := S.X("77"); word := U.FromWord(9); Doc("07", x);
+  status := D.GetBool(v, path, truth); Note(truth);
+  status := D.GetInt(v, path, int); Note(int # 77);
+  status := D.GetUInt64(v, path, word); Note(word # U.FromWord(9));
+  status := D.GetReal(v, path, real); Note(real # 7.5);
+  real := 7.5; status := D.GetNumber(v, path, real); Note(real # 7.5);
+  status := D.GetText(v, path, text); Note(text # "old");
+  status := D.GetRawText(v, path, data); Note(data # S.X("77"));
+  data := S.X("77"); status := D.GetBytes(v, path, data); Note(data # S.X("77"));
+  int := 77; status := D.GetTimestamp(v, path, int, nanos); Note((int # 77) OR (nanos # 78));
+  int := 77; data := S.X("77"); status := D.GetExtension(v, path, int, data); Note((int # 77) OR (data # S.X("77")));
+  data := S.X("77"); status := D.GetSource(v, path, data); Note(data # S.X("77"));
+  status := D.Get(v, path, x); Note(D.IntOr(x, "", 0) # 7)
+RETURN all
+END Probe;
+
+PROCEDURE Typed;
+VAR v, none, x: D.Value; r: REAL; n: INTEGER;
+BEGIN
+  ASSERT(Probe(none, "") = "mmmmmmmmmmmm"); ASSERT(Probe(none, "a[") = "pppppppppppp");
+  Doc("9c c0 c3 05 ff cfffffffffffffffff ca3f800000 a161 c40161 d6ff00000001 d40361 90 80", v);
+  ASSERT(Probe(v, "[0]") = "wwwwwwwwwwoo"); ASSERT(Probe(v, "[1]") = "owwwwwwwwwoo"); ASSERT(Probe(v, "[2]") = "woowowwwwwoo");
+  ASSERT(Probe(v, "[3]") = "wovwowwwwwoo"); ASSERT(Probe(v, "[4]") = "wvowvwwwwwoo"); ASSERT(Probe(v, "[5]") = "wwwoowwwwwoo");
+  ASSERT(Probe(v, "[6]") = "wwwwwoowwwoo"); ASSERT(Probe(v, "[7]") = "wwwwwwwowwoo"); ASSERT(Probe(v, "[8]") = "wwwwwwwwowoo");
+  ASSERT(Probe(v, "[9]") = "wwwwwwwwwooo"); ASSERT(Probe(v, "[10]") = "wwwwwwwwwwoo"); ASSERT(Probe(v, "[11]") = "wwwwwwwwwwoo");
+  ASSERT(Probe(v, "[12]") = "mmmmmmmmmmmm"); ASSERT(Probe(v, "[18446744073709551615]") = "mmmmmmmmmmmm");
+  ASSERT(Probe(v, "a") = "wwwwwwwwwwww"); ASSERT(Probe(v, "[0].a[3]{4}") = "mmmmmmmmmmmm"); ASSERT(Probe(v, "[2][0]") = "wwwwwwwwwwww");
+  ASSERT(Probe(v, "[11].a") = "mmmmmmmmmmmm"); ASSERT(Probe(v, "[12][") = "pppppppppppp");
+  Raw("a2c328", v); ASSERT(Probe(v, "") = "wwwwwuowwwoo");
+  (* Integers as REAL, only without rounding. *)
+  Doc("9a cf0020000000000000 cf0020000000000001 cf8000000000000000 cf8000000000000400 cf8000000000000800 cfffffffffffffffff cffffffffffffff800"
+    + "cf7fffffffffffffff d38000000000000000 d3ffdfffffffffffff", v);
+  ASSERT((D.GetNumber(v, "[0]", r) = D.Ok) & (r = 9007199254740992.0)); ASSERT(D.GetNumber(v, "[1]", r) = D.Overflow); ASSERT((D.NumberOr(v, "[0]", 0.5) = 9007199254740992.0) & (D.NumberOr(v, "[1]", 0.5) = 0.5) & (D.RealOr(v, "[0]", 0.5) = 0.5));
+  ASSERT((D.GetNumber(v, "[2]", r) = D.Ok) & (r = 9223372036854775808.0)); ASSERT(D.GetNumber(v, "[3]", r) = D.Overflow);
+  ASSERT((D.GetNumber(v, "[4]", r) = D.Ok) & (r = 9223372036854777856.0)); ASSERT(D.GetNumber(v, "[5]", r) = D.Overflow);
+  ASSERT((D.GetNumber(v, "[6]", r) = D.Ok) & (r = 18446744073709549568.0)); ASSERT(D.GetNumber(v, "[7]", r) = D.Overflow);
+  ASSERT((D.GetNumber(v, "[8]", r) = D.Ok) & (r = -9223372036854775808.0)); ASSERT(D.GetNumber(v, "[9]", r) = D.Overflow);
+  (* With a default. *)
+  Doc("85 a161 05 a162 cb3ff8000000000000 a163 c3 a164 a178 a165 c0", v);
+  ASSERT((D.IntOr(v, "a", 9) = 5) & (D.IntOr(v, "b", 9) = 9) & (D.IntOr(v, "z", 9) = 9) & (D.IntOr(v, "e", 9) = 9));
+  ASSERT((D.RealOr(v, "b", 9.0) = 1.5) & (D.RealOr(v, "a", 9.0) = 9.0)); ASSERT(D.BoolOr(v, "c", FALSE) & D.BoolOr(v, "a", TRUE));
+  ASSERT((D.TextOr(v, "d", "?") = "x") & (D.TextOr(v, "a", "?") = "?"));
+  (* The same variable as a source and as a target. *)
+  ASSERT((D.Get(v, "d", v) = D.Ok) & (D.TextOr(v, "", "") = "x") & (D.Path(v) = "d")); ASSERT(D.KeyValue(v, v) & (D.TextOr(v, "", "") = "d"));
+  Doc("93 01 02 03", v); n := 1; ASSERT(D.Next(v, n, v) & (n = 2) & (D.IntOr(v, "", 0) = 2) & ~D.Next(v, n, x) & (n = 2));
+  n := -1; Doc("9101", v); ASSERT(~D.Next(v, n, x) & (n = -1)); n := 1; ASSERT(~D.Next(v, n, x)); n := 7FFFFFFFFFFFFFFFH; ASSERT(~D.Next(v, n, x));
+  ASSERT((D.Kind(none) = D.None) & (D.Count(none) = 0) & (D.Path(none) = "") & (D.Offset(none) = -1) & (LEN(D.Format(none)) = 0) & (D.Key(none) = "") & ~D.KeyValue(none, x))
+END Typed;
+
+PROCEDURE Written;
+VAR v, x, key: D.Value; i: INTEGER;
+
+  PROCEDURE Is(path: STRING; n: INTEGER);
+  BEGIN ASSERT(D.IntOr(v, path, -1) = n)
+  END Is;
+
+  PROCEDURE Bad(path: STRING);
+  BEGIN ASSERT(D.Get(v, path, x) = D.InvalidPath); ASSERT((D.IntOr(v, path, -7) = -7) & (D.TextOr(v, path, "-") = "-") & D.BoolOr(v, path, TRUE) & (D.RealOr(v, path, 0.5) = 0.5) & (D.NumberOr(v, path, 0.5) = 0.5))
+  END Bad;
+
+BEGIN
+  (* {"a": 1, "a.b": 2, "": 3, "q\"'\n": 4, "é": 5, 3: 6, -2: 7, 2^64-1: 8, nil: 9, [1, 2]: 10, 1.5: 11, "3": 12, true: 13, <61>: 14, {1: 2, 3: 4}: 15} *)
+  Doc("8f a16101 a3612e6202 a003 a47122270a04 a2c3a905 0306 fe07 cfffffffffffffffff08 c009 9201020a ca3fc000000b a1330c c30d c401610e 82010203040f", v);
+  Is("a", 1); Is("\"a\"", 1); Is("'a'", 1); Is("\"\\u0061\"", 1); Is("\"a.b\"", 2); Is("\"\"", 3); Is("''", 3); Is("\"q\\\"'\\n\"", 4);
+  Is("\"\\u00e9\"", 5); Is("'é'", 5); Is("{3}", 6); Is("{03}", 6); Is("{-2}", 7); Is("{18446744073709551615}", 8); Is("{=c0}", 9); Is("{=920102}", 10); Is("{=dc0002cc0102}", 10);
+  Is("{=ca3fc00000}", 11); Is("{=cb3ff8000000000000}", 11); Is("3", 12); Is("{=c3}", 13); Is("{=C3}", 13); Is("{=c40161}", 14); Is("{=8201020304}", 15); Is("{=8203040102}", 15);
+  Is("{=03}", 6); Is("{=a161}", 1); Is("{4}", -1); Is("{-9223372036854775808}", -1); Is("{-0}", -1); Is("{=9101}", -1); Is("{=a180}", -1);
+  Bad("{=8101}"); Bad("{=}"); Bad("{=c}"); Bad("{=c3"); Bad("{=c1}"); Bad("{=c3c3}"); Bad("{=820101cc0102}"); Bad("{18446744073709551616}"); Bad("{-9223372036854775809}");
+  Bad("{}"); Bad("{-}"); Bad("{3"); Bad("{3.5}"); Bad("{a}"); Bad("[1"); Bad("[]"); Bad("[-1]"); Bad("[99999999999999999999]"); Bad(".a"); Bad("a."); Bad("a..b"); Bad("a.[1]"); Bad("a b");
+  Bad("a.{1}"); Bad("\"a"); Bad("'a"); Bad("\"\\x\""); Bad("\"\\ud800\""); Bad("\"\\u00\""); Bad("\"\\"); Bad("é"); Bad("a\"b\""); Bad("a]"); Bad("$");
+  (* What Path writes. *)
+  i := 0; WHILE D.Next(v, i, x) DO ASSERT(D.IntOr(x, "", 0) = i); ASSERT(D.IntOr(v, D.Path(x), 0) = i) END; ASSERT(i = 15);
+  i := 3; ASSERT(D.Next(v, i, x) & (D.Path(x) = "\"q\\\"'\\u000a\"")); i := 7; ASSERT(D.Next(v, i, x) & (D.Path(x) = "{18446744073709551615}"));
+  i := 9; ASSERT(D.Next(v, i, x) & (D.Path(x) = "{=920102}") & (D.Key(x) = "") & D.KeyValue(x, key) & (D.Count(key) = 2) & (D.IntOr(key, "[1]", 0) = 2));
+  ASSERT(D.Get(key, "[1]", x) = D.Ok); ASSERT((D.Path(x) = "[1]") & (D.Offset(x) = D.Offset(key) + 2));
+  ASSERT((D.Quote("a-b_9") = "a-b_9") & (D.Quote("") = "\"\"") & (D.Quote("a b") = "\"a b\"") & (D.Label(-3) = "{-3}"));
+  Raw("81 a180 81 a161 91 c0", v); ASSERT(D.Get(v, "{=a180}.a[0]", x) = D.Ok); ASSERT((D.Path(x) = "{=a180}.a[0]") & (D.Key(x) = ""));
+  (* Keys that are maps and begin alike, the longest first and last. *)
+  Doc("82 81a16101 01 81a161cd0100 02", v); ASSERT((D.IntOr(v, "{=81a16101}", 0) = 1) & (D.IntOr(v, "{=81a161cd0100}", 0) = 2));
+  Doc("82 81a161cd0100 02 81a16101 01", v); ASSERT((D.IntOr(v, "{=81a16101}", 0) = 1) & (D.IntOr(v, "{=81a161cd0100}", 0) = 2));
+  Doc("93 91 91 05 81 a161 92 06 07 08", v); ASSERT((D.IntOr(v, "[0][0][0]", 0) = 5) & (D.IntOr(v, "[1].a[1]", 0) = 7) & (D.IntOr(v, "[2]", 0) = 8));
+  ASSERT((D.KindName(D.Map) = "a map") & (D.KindName(D.Timestamp) = "a timestamp") & (D.KindName(99) = "nothing"))
+END Written;
+
+(* A text of before letters and then 1500 times the character c, read again. *)
+PROCEDURE Long(before, c: INTEGER);
+VAR s, found: STRING; v: D.Value; b: D.Builder; err: D.Error; i: INTEGER;
+BEGIN
+  FOR i := 1 TO before DO s := s + "a" END; FOR i := 1 TO 1500 DO s := s + STR(CHR(c)) END;
+  D.AddText(b, s); ASSERT(D.FinishValue(b, v, err) = D.Ok); ASSERT((D.GetText(v, "", found) = D.Ok) & (found = s))
+END Long;
+
+(* The escapes of a key in quotes, both when a path is read and when one is written. *)
+PROCEDURE Escapes;
+VAR v: D.Value; i: INTEGER; smile: STRING;
+
+  (* The key with the character c, written as escape in double quotes. *)
+  PROCEDURE Reads(escape: STRING; c: INTEGER);
+  VAR b: D.Builder; err: D.Error;
+  BEGIN
+    D.BeginMap(b); D.PutInt(b, "x", 1); D.PutInt(b, STR(CHR(c)), 2); D.PutInt(b, "y", 3); D.EndMap(b); ASSERT(D.FinishValue(b, v, err) = D.Ok);
+    ASSERT(D.IntOr(v, "\"" + escape + "\"", 0) = 2); ASSERT(D.IntOr(v, D.Quote(STR(CHR(c))), 0) = 2)
+  END Reads;
+
+  PROCEDURE Refuses(path: STRING);
+  VAR x: D.Value;
+  BEGIN ASSERT((D.InvalidPath = D.Get(v, path, x)) & (D.IntOr(v, path, -7) = -7))
+  END Refuses;
+
+  (* Whether Quote writes the characters first to last as an escape, and those beside them not. *)
+  PROCEDURE Hides(first, last: INTEGER);
+  VAR c: INTEGER; digits: STRING;
+  BEGIN
+    FOR c := first - 1 TO last + 1 DO
+      digits := "000" + Text.FromIntBase(c, 16); ASSERT(Text.Substr(digits, LEN(digits) - 4, 4, digits));
+      IF (c >= first) & (c <= last) THEN ASSERT(D.Quote(STR(CHR(c))) = "\"\\u" + digits + "\"") ELSIF c >= 0 THEN ASSERT(D.Quote(STR(CHR(c)) + " ") = "\"" + STR(CHR(c)) + " \"") END
+    END
+  END Hides;
+
+BEGIN
+  Reads("\\b", 8); Reads("\\t", 9); Reads("\\n", 10); Reads("\\f", 12); Reads("\\r", 13); Reads("\\\"", 34); Reads("\\/", 47); Reads("\\\\", 92);
+  Reads("\\u0000", 0); Reads("\\u00E9", 0E9H); Reads("\\uffff", 0FFFFH);
+  Reads("\\ud800\\udc00", 10000H); Reads("\\ud83d\\ude00", 1F600H); Reads("\\uDBFF\\uDFFF", 10FFFFH);
+  Refuses("\"\\ud83d\""); Refuses("\"\\ud83dx\""); Refuses("\"\\ud83d\\n\""); Refuses("\"\\ud83d\\ud83d\""); Refuses("\"\\ud83d\\u0041\""); Refuses("\"\\ude00\""); Refuses("\"\\ud83d\\ude0\"");
+  Hides(0, 31); Hides(127, 159); Hides(61CH, 61CH); Hides(200EH, 200FH); Hides(2028H, 202EH); Hides(2066H, 2069H); Hides(0FEFFH, 0FEFFH);
+  (* Texts that are decoded in blocks: a character of 2, 3 and 4 bytes at every place across the end of a block. *)
+  FOR i := 0 TO 3 DO Long(i, 0E9H); Long(i, 20ACH); Long(i, 1F600H) END;
+  smile := STR(CHR(1F600H)); ASSERT((LEN(smile) = 1) & (D.Quote(smile) = "\"" + smile + "\""))
+END Escapes;
+
+(* ---- errors ---- *)
+
+PROCEDURE Errors;
+VAR err: D.Error; v: D.Value; limits: D.Limits; at, i: INTEGER; name, start: STRING;
+
+  PROCEDURE Says(hex: STRING; status: INTEGER; text: STRING);
+  BEGIN ASSERT(D.Parse(S.X(hex), v, err) = status); ASSERT((err.code = status) & Same(D.Explain(err), text))
+  END Says;
+
+  PROCEDURE Within(hex: STRING; bytes, depth, entries, status: INTEGER; text: STRING);
+  BEGIN
+    D.Defaults(limits); limits.bytes := bytes; limits.depth := depth; limits.entries := entries;
+    ASSERT(D.ParseWithin(S.X(hex), limits, v, err) = status); ASSERT(Same(D.Explain(err), text))
+  END Within;
+
+BEGIN
+  Says("", D.Syntax, "byte 0: expected a value, but there is nothing here"); ASSERT(err.cut);
+  Says("9201", D.Syntax, "byte 2: expected the rest of the value, but the input ends"); ASSERT(err.cut & (err.path = ""));
+  Says("0101", D.Syntax, "byte 1: expected nothing more after the value"); ASSERT(~err.cut);
+  Says("82 a161 92 01 c1", D.Syntax, "byte 5, in a: no value begins like this"); ASSERT(err.path = "a");
+  Says("92 01 82 a161 01 a162 91 a2c328", D.InvalidUTF8, "byte 10, in [1].b: this text is not UTF-8");
+  Says("81 91 81 a161 c1 05", D.Syntax, "byte 5: no value begins like this");                      (* inside a key: the map with the key *)
+  Says("91 82 a161 01 a161 02", D.Duplicate, "byte 5, in [0]: the key [0].a is already defined at byte 2");
+  ASSERT((err.offset = 5) & (err.first = 2) & (err.path = "[0]") & (err.key = "[0].a"));
+  Says("82 cc03 01 03 02", D.Duplicate, "byte 4: the key {3} is already defined at byte 1");
+  Says("81 a161 81 91 82 05 c0 05 c1 c0", D.Syntax, "byte 9, in a: no value begins like this");
+  Says("81 a161 81 91 82 05 c0 05 c2 c0", D.Duplicate, "byte 8, in a: the key [0]{5} is already defined at byte 6");     (* the path in the key *)
+  Says("83 01c0 02c0 82 03c0 03c0 c0", D.Duplicate, "byte 8: the key {3} is already defined at byte 6");
+  Says("c70cff 3b9aca00 0000000000000000", D.Syntax, "byte 0: no value begins like this");
+  (* Limits, on both sides. *)
+  Within("93010203", 4, 1, 4, D.Ok, "no error"); Within("93010203", 3, 1, 4, D.TooLarge, "byte 0: the input is larger than the limit");
+  Within("93 cc01 02 03", 4, 1, 4, D.TooLarge, "byte 1: the input is larger than the limit"); Within("92 a3", 5, 1, 9, D.TooLarge, "byte 1: the input is larger than the limit");
+  Within("92 a3", 6, 1, 9, D.Syntax, "byte 2: expected the rest of the value, but the input ends"); ASSERT(err.cut);
+  (* 100000 items, and as many pairs, which are twice as many items. *)
+  Within("dd000186a0", 1000, 1, 2000000, D.TooLarge, "byte 0: the input is larger than the limit"); ASSERT(~err.cut);
+  Within("dd000186a0", 100004, 1, 2000000, D.TooLarge, "byte 0: the input is larger than the limit");
+  Within("dd000186a0", 100005, 1, 2000000, D.Syntax, "byte 5: expected the rest of the value, but the input ends"); ASSERT(err.cut);
+  Within("df000186a0", 200004, 1, 2000000, D.TooLarge, "byte 0: the input is larger than the limit");
+  Within("df000186a0", 200005, 1, 2000000, D.Syntax, "byte 5: expected the rest of the value, but the input ends"); ASSERT(err.cut);
+  Within("92 cd", 4, 1, 9, D.TooLarge, "byte 1: the input is larger than the limit"); Within("92 cd", 5, 1, 9, D.Syntax, "byte 2: expected the rest of the value, but the input ends");   (* a head that is cut *)
+  D.Defaults(limits); limits.bytes := 5; at := 1; ASSERT((D.ParseNextWithin(S.X("c095"), limits, at, v, err) = D.TooLarge) & (at = 1) & (err.offset = 1) & ~err.cut);
+  limits.bytes := 6; ASSERT((D.ParseNextWithin(S.X("c095"), limits, at, v, err) = D.Syntax) & (at = 1) & err.cut);
+  Within("93010203", 4, 1, 3, D.TooLarge, "byte 0: there are more values than the limit");
+  Within("9190", 2, 2, 2, D.Ok, "no error"); Within("9190", 2, 1, 2, D.TooLarge, "byte 1: this is nested deeper than the limit");
+  Within("05", 0, 1, 1, D.InvalidRange, "the limits or the position are out of range"); Within("05", 1, 0, 1, D.InvalidRange, "the limits or the position are out of range");
+  Within("05", 1, 1, 0, D.InvalidRange, "the limits or the position are out of range");
+  (* Announcements: nothing waits for what is over a limit, and what is under it is only cut. *)
+  Says("c601000000", D.TooLarge, "byte 0: the input is larger than the limit"); Says("c600ffffff", D.TooLarge, "byte 0: the input is larger than the limit");
+  Says("c600fffffb", D.Syntax, "byte 5: expected the rest of the value, but the input ends"); ASSERT(err.cut);
+  Says("dd001e8480", D.TooLarge, "byte 0: there are more values than the limit"); Says("dd001e847f", D.Syntax, "byte 5: expected the rest of the value, but the input ends");
+  Within("dfffffffff", 7FFFFFFFFFFFFFFFH, 7FFFFFFFFFFFFFFFH, 7FFFFFFFFFFFFFFFH, D.Syntax, "byte 5: expected the rest of the value, but the input ends");
+  Within("dbffffffff61", 7FFFFFFFFFFFFFFFH, 7FFFFFFFFFFFFFFFH, 7FFFFFFFFFFFFFFFH, D.Syntax, "byte 6: expected the rest of the value, but the input ends");
+  Within("c6ffffffff", 7FFFFFFFFFFFFFFFH, 1, 1, D.Syntax, "byte 5: expected the rest of the value, but the input ends");
+  (* Many values, one after the other. *)
+  at := 0; i := 0; WHILE (at < 6) & (D.ParseNext(S.X("01 9102 c0 a161"), at, v, err) = D.Ok) DO INC(i) END; ASSERT((i = 4) & (at = 6) & (D.TextOr(v, "", "") = "a"));
+  at := 1; ASSERT((D.ParseNext(S.X("c1 82a161c0a161c0"), at, v, err) = D.Duplicate) & (at = 1) & (err.offset = 5) & (err.first = 2));
+  at := 2; ASSERT((D.ParseNext(S.X("0101"), at, v, err) = D.Syntax) & err.cut & (err.offset = 2) & (at = 2));
+  at := -1; ASSERT((D.ParseNext(S.X("0101"), at, v, err) = D.InvalidRange) & (at = -1)); at := 3; ASSERT(D.ParseNext(S.X("0101"), at, v, err) = D.InvalidRange);
+  (* Words for everything, and nothing in them that breaks a line. *)
+  FOR i := 0 TO 17 DO IF i # 13 THEN IF i # 14 THEN ASSERT(D.Describe(i) # "unknown status") END END END; ASSERT(D.Describe(13) = "unknown status");
+  name := "a\nb"; ASSERT((D.LoadFile("no-such\nfile", v, err) = D.FileMissing) & (D.Explain(err) = "no-such?file: the file does not exist"));
+  name := ""; FOR i := 1 TO 60 DO name := name + "aaaaa" END;
+  D.Defaults(limits); ASSERT(D.ParseWithin(S.X("82 da012c") + Text.Encode(name) + S.X("c0 da012c") + Text.Encode(name) + S.X("c0"), limits, v, err) = D.Duplicate);
+  ASSERT((err.key = name) & (LEN(D.Explain(err)) < 260));
+  ASSERT(Text.Substr(name, 0, 250, name) & Text.Substr(name, 0, 200, start)); ASSERT(D.LoadFile(name, v, err) = D.FileMissing);
+  ASSERT((err.name = name) & (D.Explain(err) = start + "...: the file does not exist"))
+END Errors;
+
+(* ---- the builder ---- *)
+
+PROCEDURE Building;
+VAR b, c: D.Builder; data: BYTES; doc, none, x: D.Value; err: D.Error; i: INTEGER; r: REAL;
+
+  PROCEDURE Fails(status, call: INTEGER; path, text: STRING);
+  BEGIN
+    data := S.X("77"); ASSERT(D.Finish(b, data, err) = status); ASSERT(Same(D.Explain(err), text)); ASSERT((err.code = status) & (err.call = call) & (err.path = path) & (data = S.X("77")) & (err.offset = -1));
+    D.AddInt(b, 5); ASSERT((D.Finish(b, data, err) = D.Ok) & (S.H(data) = "05") & (err.code = D.Ok))      (* it is empty again *)
+  END Fails;
+
+BEGIN
+  D.BeginMap(b); D.PutInt(b, "i", -1); D.PutUInt64(b, "u", U.FromWord(-1)); D.PutReal(b, "r", 0.5); D.PutBool(b, "t", TRUE); D.PutText(b, "s", "é"); D.PutBytes(b, "y", S.X("00"));
+  D.PutNull(b, "n"); D.PutTimestamp(b, "z", 1, 2); D.PutExtension(b, "x", -128, S.X("0102")); Doc("cc05", x); D.PutValue(b, "v", x); D.AddLabel(b, 300); D.BeginArray(b); D.EndArray(b);
+  D.AddKeyValue(b, x); D.BeginMap(b); D.EndMap(b); D.EndMap(b); c := b;
+  ASSERT(D.Finish(b, data, err) = D.Ok);
+  ASSERT(S.H(data) = "8c" + "a169ff" + "a175cfffffffffffffffff" + "a172ca3f000000" + "a174c3" + "a173a2c3a9" + "a179c40100" + "a16ec0" + "a17ad7ff0000000800000001" + "a178d5800102" + "a176cc05"
+    + "cd012c90" + "cc0580");
+  ASSERT((D.FinishValue(c, doc, err) = D.Ok) & (D.IntOr(doc, "v", 0) = 5) & (D.Count(doc) = 12));          (* a copy goes on by itself *)
+  (* The first mistake, with its call and its place. *)
+  Fails(D.InvalidState, 1, "", "call 1: nothing was added");
+  D.BeginMap(b); D.PutInt(b, "a", 1); D.AddInt(b, 5); D.AddInt(b, 5); D.EndMap(b); Fails(D.InvalidState, 3, "", "call 3: a value in a map needs a key before it");
+  D.BeginMap(b); D.AddKey(b, "a"); D.AddKey(b, "b"); Fails(D.InvalidState, 3, "", "call 3: the key before this has no value");
+  D.BeginMap(b); D.AddKey(b, "a"); D.EndMap(b); Fails(D.InvalidState, 3, "", "call 3: the key before this has no value");
+  D.AddInt(b, 1); D.AddInt(b, 2); Fails(D.InvalidState, 2, "", "call 2: the document is already complete"); D.AddInt(b, 1); D.AddKey(b, "a"); Fails(D.InvalidState, 2, "", "call 2: the document is already complete");
+  D.BeginArray(b); D.AddInt(b, 9); D.BeginMap(b); D.AddKey(b, "k"); D.BeginArray(b); D.EndArray(b); D.AddKey(b, "l"); D.BeginArray(b); D.AddKey(b, "x");
+  Fails(D.InvalidState, 9, "[1].l", "call 9, in [1].l: a key belongs only in a map");
+  D.BeginArray(b); D.EndMap(b); Fails(D.InvalidState, 2, "", "call 2: there is no map to end here"); D.EndArray(b); Fails(D.InvalidState, 1, "", "call 1: there is no array to end here");
+  D.BeginMap(b); D.EndArray(b); Fails(D.InvalidState, 2, "", "call 2: there is no array to end here"); D.BeginArray(b); D.BeginArray(b); Fails(D.InvalidState, 3, "[0]", "call 3, in [0]: an array or a map is not ended");
+  D.AddValue(b, none); Fails(D.InvalidState, 1, "", "call 1: nothing was read into this value"); D.BeginMap(b); D.AddKeyValue(b, none); Fails(D.InvalidState, 2, "", "call 2: nothing was read into this value");
+  D.AddExtension(b, -1, data); Fails(D.InvalidValue, 1, "", "call 1: the type of an extension is -128 to 127, and -1 is for timestamps"); D.AddExtension(b, 128, data);
+  Fails(D.InvalidValue, 1, "", "call 1: the type of an extension is -128 to 127, and -1 is for timestamps"); D.AddTimestamp(b, 0, 1000000000); Fails(D.InvalidValue, 1, "", "call 1: the nanoseconds of a timestamp are 0 to 999999999");
+  D.BeginArray(b); D.AddTimestamp(b, 0, -1); Fails(D.InvalidValue, 2, "", "call 2: the nanoseconds of a timestamp are 0 to 999999999");
+  (* Equal keys, found at the end. *)
+  D.BeginArray(b); D.BeginMap(b); D.PutInt(b, "a", 1); D.AddLabel(b, 3); D.AddNull(b); D.PutInt(b, "a", 1); D.EndMap(b); D.EndArray(b); Fails(D.Duplicate, 0, "[0]", "in [0]: the key [0].a is there twice");
+  D.AddInt(b, 1); D.Reset(b); D.AddInt(b, 2); ASSERT((D.Finish(b, data, err) = D.Ok) & (S.H(data) = "02"));
+  (* A real keeps its bits, in 32 of them if they are enough. *)
+  r := SYSTEM.VAL(REAL, U.FromWord(7FF0000000000001H)); D.AddReal(b, r); ASSERT((D.Finish(b, data, err) = D.Ok) & (S.H(data) = "cb7ff0000000000001"));
+  D.AddReal(b, 0.1); ASSERT((D.Finish(b, data, err) = D.Ok) & (S.H(data) = "cb3fb999999999999a")); D.AddReal(b, SYSTEM.VAL(REAL, U.FromWord(LSL(1, 63)))); ASSERT((D.Finish(b, data, err) = D.Ok) & (S.H(data) = "ca80000000"));
+  (* A part of a document, with all that is in it. *)
+  Doc("82 a161 92 cc01 81 cc02 dc0000 a162 c0", doc); ASSERT(D.Get(doc, "a", x) = D.Ok); D.AddValue(b, x); ASSERT((D.Finish(b, data, err) = D.Ok) & (S.H(data) = "92cc0181cc02dc0000"));
+  (* Open and shut around the places where the open ones move, and deeper than any stack would allow. *)
+  FOR i := 1 TO 700 DO D.BeginArray(b); IF i MOD 100 = 0 THEN D.AddInt(b, i DIV 100) END END; FOR i := 1 TO 500 DO D.EndArray(b) END;
+  FOR i := 1 TO 400 DO D.BeginMap(b); D.AddLabel(b, 1) END; D.AddNull(b); FOR i := 1 TO 400 DO D.EndMap(b) END; FOR i := 1 TO 200 DO D.EndArray(b) END;
+  ASSERT(D.FinishValue(b, doc, err) = D.Ok); x := doc;
+  FOR i := 1 TO 199 DO IF i = 100 THEN ASSERT((D.Count(x) = 2) & (D.IntOr(x, "[0]", 0) = 1)); ASSERT(D.Get(x, "[1]", x) = D.Ok) ELSE ASSERT(D.Count(x) = 1); ASSERT(D.Get(x, "[0]", x) = D.Ok) END END;
+  ASSERT((D.Count(x) = 3) & (D.IntOr(x, "[0]", 0) = 2) & (Items(x, "[1]") = 1) & (Items(x, "[2]") = 1))
+END Building;
+
+(* ---- changing ---- *)
+
+PROCEDURE Changing;
+VAR doc, old, part, x, none: D.Value; before: STRING; i, k, size: INTEGER; err: D.Error;
+
+  PROCEDURE Is(status: INTEGER; hex: STRING);
+  BEGIN ASSERT(status = D.Ok); ASSERT(Same(Source(doc), hex)); before := hex
+  END Is;
+
+  PROCEDURE Not(status, wanted: INTEGER);
+  BEGIN ASSERT(status = wanted); ASSERT(Source(doc) = before)
+  END Not;
+
+BEGIN
+  (* What is not changed keeps its bytes, also a longer form than needed. *)
+  Doc("83 a161 cc01 a162 dc0002 cd0003 04 d90163 c0", doc); old := doc;
+  Is(D.SetInt(doc, "a", 300), "83a161cd012ca162dc0002cd000304d90163c0"); ASSERT(Source(old) = "83a161cc01a162dc0002cd000304d90163c0");
+  Is(D.SetInt(doc, "b[2]", 5), "83a161cd012ca16293cd00030405d90163c0"); Is(D.SetBool(doc, "b[0]", TRUE), "83a161cd012ca16293c30405d90163c0");
+  Is(D.SetText(doc, "{7}", "x"), "84a161cd012ca16293c30405d90163c007a178"); Is(D.Remove(doc, "b[1]"), "84a161cd012ca16292c305d90163c007a178");
+  Is(D.Remove(doc, "a"), "83a16292c305d90163c007a178"); Is(D.Remove(doc, "{7}"), "82a16292c305d90163c0"); Is(D.Remove(doc, "b"), "81d90163c0"); Is(D.Remove(doc, "c"), "80");
+  (* What a path needs is made, and a null counts as nothing. *)
+  Is(D.SetNull(doc, "users[0].name"), "81a575736572739181a46e616d65c0"); Is(D.SetReal(doc, "users[0].name{=c3}[0]", 1.5), "81a575736572739181a46e616d6581c391ca3fc00000");
+  Is(D.SetUInt64(doc, "users", U.FromWord(-1)), "81a57573657273cfffffffffffffffff"); Is(D.SetTimestamp(doc, "users", -1, 5), "81a57573657273c70cff00000005ffffffffffffffff");
+  Is(D.SetExtension(doc, "users", 5, S.X("aa")), "81a57573657273d405aa"); Is(D.Set(doc, "users", old), "81a5757365727383a161cc01a162dc0002cd000304d90163c0");
+  Is(D.Remove(doc, "users.b"), "81a5757365727382a161cc01d90163c0");
+  (* Refused, and nothing changed. *)
+  Not(D.SetInt(doc, "users.a.b", 1), D.WrongType); Not(D.SetInt(doc, "users[0]", 1), D.WrongType); Not(D.SetInt(doc, "new[1]", 1), D.Missing); Not(D.SetInt(doc, "users.c[1]", 1), D.Missing);
+  Not(D.SetInt(doc, "users..a", 1), D.InvalidPath); Not(D.SetInt(doc, "users.a.b.", 1), D.InvalidPath); Not(D.Set(doc, "users", none), D.InvalidState);
+  Not(D.SetExtension(doc, "users", -1, S.X("aa")), D.InvalidValue); Not(D.SetTimestamp(doc, "users", 0, 1000000000), D.InvalidValue);
+  Not(D.Remove(doc, "nobody"), D.Missing); Not(D.Remove(doc, "users[0]"), D.WrongType); Not(D.Remove(doc, "["), D.InvalidPath);
+  Doc("9101", doc); before := "9101"; Not(D.SetInt(doc, "[2]", 1), D.Missing); Not(D.SetInt(doc, "[18446744073709551615]", 1), D.Missing); Is(D.SetInt(doc, "[1]", 2), "920102");
+  (* From nothing, and to nothing. *)
+  ASSERT(D.SetInt(none, "a[1]", 1) = D.Missing); ASSERT((D.Kind(none) = D.None) & (D.Remove(none, "") = D.Missing));
+  doc := none; Is(D.SetInt(doc, "a[0]", 1), "81a1619101"); doc := none; Is(D.SetInt(doc, "", 1), "01"); Is(D.SetBytes(doc, "", S.X("01")), "c40101");
+  ASSERT((D.Remove(doc, "") = D.Ok) & (D.Kind(doc) = D.None));
+  (* A part becomes a document of its own. *)
+  Doc("82 a161 92 01 93 02 03 04 a162 c0", old); ASSERT(D.Get(old, "a[1]", part) = D.Ok); doc := part;
+  Is(D.SetInt(doc, "[1]", 9), "93020904"); ASSERT((Source(part) = "93020304") & (Source(old) = "82a161920193020304a162c0") & (D.Path(part) = "a[1]") & (D.Path(doc) = ""));
+  doc := part; Is(D.Remove(doc, "[0]"), "920304"); doc := part; Is(D.SetInt(doc, "[3]", 5), "9402030405"); doc := part; Is(D.SetInt(doc, "", 5), "05");
+  (* A document in itself. *)
+  Doc("81 a161 01", doc); Is(D.Set(doc, "b", doc), "82a16101a16281a16101"); Is(D.Set(doc, "a", doc), "82a16182a16101a16281a16101a16281a16101");
+  (* A key that is another key by another spelling. *)
+  Doc("81 cc05 01", doc); Is(D.SetInt(doc, "{5}", 2), "81cc0502"); Is(D.SetInt(doc, "{=cd0005}", 3), "81cc0503"); Is(D.SetInt(doc, "{=cd0006}", 4), "82cc0503cd000604");
+  (* Heads that become longer and shorter: 15 and 16 items, 65535 and 65536. *)
+  doc := none; FOR i := 0 TO 15 DO ASSERT(D.SetInt(doc, "[" + Text.FromInt(i) + "]", i) = D.Ok) END;
+  ASSERT(Source(doc) = "dc0010000102030405060708090a0b0c0d0e0f"); Is(D.Remove(doc, "[3]"), "9f0001020405060708090a0b0c0d0e0f");
+  ASSERT(D.Parse(S.X("dcffff") + Zeros(65535), doc, err) = D.Ok); ASSERT(D.SetInt(doc, "[65535]", 1) = D.Ok); ASSERT(D.Parse(S.X("dd00010000") + Zeros(65535) + S.X("01"), old, err) = D.Ok);
+  ASSERT(D.Format(doc) = D.Format(old)); ASSERT((D.Remove(doc, "[65535]") = D.Ok) & (LEN(Source(doc)) = 2 * 65538));
+  (* The same as building it: every place of a small document set, removed and put back. *)
+  Doc("84 a161 93 01 02 03 05 82 a162 c0 c3 c2 90 a178 d6ff00000001 d40162", old); i := 0;
+  WHILE D.Next(old, i, part) DO
+    doc := old; ASSERT(D.Remove(doc, D.Path(part)) = D.Ok); ASSERT((D.Count(doc) = 3) & (D.Get(doc, D.Path(part), x) = D.Missing));
+    ASSERT(D.Set(doc, D.Path(part), part) = D.Ok); ASSERT(D.Count(doc) = 4); k := 0; size := 0;
+    WHILE D.Next(old, k, x) DO ASSERT(D.Get(doc, D.Path(x), x) = D.Ok); INC(size, LEN(Source(x))) END; ASSERT(size + 2 * 11 = LEN(Source(old)))
+  END
+END Changing;
+
+(* ---- files ---- *)
+
+(* A place in the home folder of root: macOS has the one that InFiles tries, and Linux the other. Everyone else has no permission to look into
+   it. Root finds that it does not exist. Nothing is written. *)
+PROCEDURE Denied(path: STRING);
+VAR doc: D.Value; err: D.Error;
+BEGIN
+  Doc("c0", doc);
+  IF D.LoadFile(path, doc, err) = D.FileMissing THEN ASSERT((D.SaveFile(path, doc, err) = D.CannotWrite) & (D.Explain(err) = path + ": the folder does not exist"))
+  ELSE
+    ASSERT((err.code = D.CannotRead) & (D.Explain(err) = path + ": no permission to read the file"));
+    ASSERT((D.SaveFile(path, doc, err) = D.CannotWrite) & (D.Explain(err) = path + ": no permission to write the file"))
+  END
+END Denied;
+
+PROCEDURE InFiles;
+CONST Name = "msgpack-test.bin";
+VAR doc, none, again: D.Value; err: D.Error; limits: D.Limits; report: Files.Report;
+BEGIN
+  Doc("82 a161 cc05 a162 90", doc); ASSERT((D.SaveFile(Name, doc, err) = D.Ok) & (err.code = D.Ok) & (err.name = Name));
+  ASSERT((D.LoadFile(Name, again, err) = D.Ok) & (Source(again) = "82a16105a16290"));
+  ASSERT((D.SaveFile(Name, none, err) = D.InvalidState) & (D.Explain(err) = Name + ": nothing was read into this value"));
+  ASSERT(D.LoadFile(Name, again, err) = D.Ok);                                 (* the old file is still there *)
+  D.Defaults(limits); limits.bytes := 7; ASSERT(D.LoadFileWithin(Name, limits, again, err) = D.Ok);
+  limits.bytes := 6; ASSERT((D.LoadFileWithin(Name, limits, doc, err) = D.TooLarge) & (D.Explain(err) = Name + ": the input is larger than the limit")); ASSERT(D.IntOr(doc, "a", 0) = 5);
+  limits.bytes := 0; ASSERT((D.LoadFileWithin(Name, limits, doc, err) = D.InvalidRange) & (err.name = Name));
+  ASSERT(Files.Replace(Name, S.X("9201"), report) = IO.Ok); ASSERT((D.LoadFile(Name, doc, err) = D.Syntax) & err.cut & (D.Explain(err) = Name + ", byte 2: expected the rest of the value, but the input ends"));
+  ASSERT((D.LoadFile("msgpack-test-none", doc, err) = D.FileMissing) & (D.Explain(err) = "msgpack-test-none: the file does not exist"));
+  ASSERT((D.LoadFile(".", doc, err) = D.CannotRead) & (D.Explain(err) = ".: this is a directory, not a file"));
+  ASSERT((D.SaveFile("msgpack-test-none/x", doc, err) = D.CannotWrite) & (D.Explain(err) = "msgpack-test-none/x: the folder does not exist"));
+  ASSERT((D.LoadFile("a" + STR(0X) + "b", doc, err) = D.CannotRead) & (D.Explain(err) = "a?b: this is not a valid file name"));
+  ASSERT((D.SaveFile("a" + STR(0X) + "b", doc, err) = D.CannotWrite) & (D.Explain(err) = "a?b: this is not a valid file name"));
+  Denied("/var/root/msgpack-test-none/x"); Denied("/root/msgpack-test-none/x"); ASSERT(D.IntOr(doc, "a", 0) = 5)
+END InFiles;
+
+(* ---- large and hostile ---- *)
+
+PROCEDURE Many(hex: STRING; count: INTEGER): BYTES;
+VAR s: BYTES;
+BEGIN IF count = 1 THEN s := S.X(hex) ELSIF count > 1 THEN s := Many(hex, count DIV 2); s := s + s; IF ODD(count) THEN s := s + S.X(hex) END END
+RETURN s
+END Many;
+
+PROCEDURE Hostile;
+CONST Deep = 100000; Wide = 100000;
+VAR limits: D.Limits; doc, x, y, key: D.Value; err: D.Error; b: D.Builder; data: BYTES; i, n: INTEGER;
+BEGIN
+  limits.bytes := 7FFFFFFFFFFFFFFFH; limits.depth := 7FFFFFFFFFFFFFFFH; limits.entries := 7FFFFFFFFFFFFFFFH;
+  (* Arrays inside each other. *)
+  data := Many("91", Deep) + S.X("c0"); ASSERT((D.Parse(data, doc, err) = D.TooLarge) & (err.offset = 100) & (LEN(err.path) = 297));
+  ASSERT(D.ParseWithin(data, limits, doc, err) = D.Ok); x := doc; n := 0; i := 0; WHILE D.Next(x, i, x) DO INC(n); i := 0 END;
+  ASSERT((n = Deep) & (D.Kind(x) = D.Null) & (LEN(D.Path(x)) = 3 * Deep) & (D.Format(doc) = data)); ASSERT((D.Get(doc, D.Path(x), y) = D.Ok) & (D.Offset(y) = Deep));
+  D.AddValue(b, doc); ASSERT((D.Finish(b, data, err) = D.Ok) & (LEN(data) = Deep + 1));
+  ASSERT((D.ParseWithin(Many("91", Deep), limits, x, err) = D.Syntax) & err.cut & (LEN(err.path) = 3 * (Deep - 1)));
+  (* Maps, each the key of the one around it, and then each with a second key. *)
+  data := Many("81", Deep) + S.X("80") + Many("c0", Deep); ASSERT((D.ParseWithin(data, limits, doc, err) = D.Ok) & (D.Format(doc) = data));
+  i := 0; ASSERT(D.Next(doc, i, x) & D.KeyValue(x, key) & (D.Count(key) = 1)); ASSERT((D.Get(doc, D.Path(x), y) = D.Ok) & (D.Offset(y) = 1));
+  data := Many("82", Deep) + S.X("80") + Many("c005c0", Deep); ASSERT(D.ParseWithin(data, limits, doc, err) = D.Ok); ASSERT(D.IntOr(doc, "{5}", 7) = 7);
+  data := Many("82", Deep) + S.X("80") + Many("c005c0", Deep - 1) + S.X("c0") + Many("81", Deep - 1); ASSERT((D.ParseWithin(data, limits, doc, err) = D.Syntax) & err.cut);
+  (* Many keys that differ only at their end, in the order that is the worst to sort, and one that is there twice. *)
+  D.BeginMap(b); FOR i := 0 TO Wide - 1 DO D.PutInt(b, "a key with a long beginning that all of them have " + Text.FromInt(i * 7919 MOD Wide), i) END; D.EndMap(b);
+  ASSERT(D.FinishValue(b, doc, err) = D.Ok); FOR i := 0 TO 999 DO ASSERT(D.IntOr(doc, "'a key with a long beginning that all of them have " + Text.FromInt(i * 7919 MOD Wide) + "'", -1) = i) END;
+  D.BeginMap(b); FOR i := 0 TO Wide - 1 DO D.AddLabel(b, i * 7919 MOD Wide); D.AddNull(b) END; D.AddLabel(b, 7919); D.AddNull(b); D.EndMap(b);
+  ASSERT((D.Finish(b, data, err) = D.Duplicate) & (err.key = "{7919}"));
+  (* The empty array costs one byte, and the limit counts it. *)
+  data := S.X("dd001e8480") + Many("90", 2000000); ASSERT(D.Parse(data, doc, err) = D.TooLarge)
+END Hostile;
+
+PROCEDURE main(): INTEGER;
+BEGIN Typed; Written; Escapes; Errors; Building; Changing; InFiles; AllCases; Hostile
+RETURN 0
+END main;
+END Main.

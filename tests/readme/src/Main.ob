@@ -1,0 +1,51 @@
+MODULE Main;
+(* What the README says in its tables and in single lines. Its whole programs are in the folder examples. *)
+IMPORT D := MsgPack.Document, U := Bits.U64;
+
+PROCEDURE Paths;
+VAR b: D.Builder; doc, port, item, user: D.Value; err: D.Error; i, n, seconds, nanos, type: INTEGER; name: STRING; data: BYTES; ratio: REAL; big: UINT64;
+BEGIN
+  D.BeginMap(b);
+    D.AddKey(b, "users"); D.BeginArray(b);
+      D.BeginMap(b); D.PutText(b, "name", "Ada"); D.PutInt(b, "age", 36); D.EndMap(b);
+      D.BeginMap(b); D.PutText(b, "name", "Bob"); D.PutNull(b, "age"); D.EndMap(b);
+    D.EndArray(b);
+    D.AddKey(b, "a.example"); D.BeginMap(b); D.PutInt(b, "port", 443); D.EndMap(b);
+    D.AddLabel(b, 3); D.AddText(b, "three"); D.AddLabel(b, -2); D.AddText(b, "minus two");
+    D.PutTimestamp(b, "seen", 1767139200, 500000000); D.PutExtension(b, "point", 1, data); D.PutReal(b, "ratio", 0.5); D.PutUInt64(b, "big", U.FromWord(-1));
+  D.EndMap(b);
+  ASSERT(D.FinishValue(b, doc, err) = D.Ok);
+
+  ASSERT((D.GetText(doc, "users[0].name", name) = D.Ok) & (name = "Ada"));
+  ASSERT((D.GetInt(doc, "'a.example'.port", n) = D.Ok) & (n = 443));
+  ASSERT(D.Get(doc, D.Quote("a.example") + ".port", port) = D.Ok); ASSERT((D.IntOr(port, "", 0) = 443) & (D.Path(port) = "\"a.example\".port"));
+  ASSERT((D.TextOr(doc, "{3}", "") = "three") & (D.TextOr(doc, D.Label(-2), "") = "minus two"));
+  ASSERT((D.GetTimestamp(doc, "seen", seconds, nanos) = D.Ok) & (seconds = 1767139200) & (nanos = 500000000));
+  ASSERT((D.GetExtension(doc, "point", type, data) = D.Ok) & (type = 1) & (LEN(data) = 0));
+  ASSERT((D.GetReal(doc, "ratio", ratio) = D.Ok) & (ratio = 0.5)); ASSERT((D.GetNumber(doc, "users[0].age", ratio) = D.Ok) & (ratio = 36.0));
+  ASSERT((D.NumberOr(doc, "users[0].age", 0.0) = 36.0) & (D.RealOr(doc, "users[0].age", 0.5) = 0.5) & (D.IntOr(doc, "users[", 7) = 7));
+  ASSERT((D.GetInt(doc, "big", n) = D.Overflow) & (D.GetUInt64(doc, "big", big) = D.Ok));
+  ASSERT((D.GetInt(doc, "users[7].age", n) = D.Missing) & (D.GetInt(doc, "users.age", n) = D.WrongType) & (D.GetInt(doc, "users.[0]", n) = D.InvalidPath));
+  ASSERT((D.GetInt(doc, "users[1].age", n) = D.WrongType) & (D.IntOr(doc, "users[1].age", 0) = 0));
+
+  i := 0; name := "";
+  ASSERT(D.Get(doc, "users[0]", user) = D.Ok);
+  WHILE D.Next(user, i, item) DO name := name + D.Key(item) + " is " + D.KindName(D.Kind(item)) + "; " END;
+  ASSERT(name = "name is a text; age is an integer; ")
+END Paths;
+
+PROCEDURE Changes;
+VAR doc, old: D.Value; err: D.Error; b: D.Builder;
+BEGIN
+  D.BeginMap(b); D.PutInt(b, "a", 1); D.EndMap(b); ASSERT(D.FinishValue(b, doc, err) = D.Ok); old := doc;
+  ASSERT(D.SetText(doc, "users[0].name", "Ada") = D.Ok); ASSERT(D.TextOr(doc, "users[0].name", "") = "Ada");
+  ASSERT((D.SetText(doc, "users[5].name", "Eve") = D.Missing) & (D.Remove(doc, "a") = D.Ok) & (D.Get(doc, "a", old) = D.Missing) & (D.IntOr(old, "a", 0) = 1));
+  D.BeginMap(b); D.AddKey(b, "x"); D.BeginArray(b); D.AddKey(b, "y"); ASSERT(D.FinishValue(b, doc, err) = D.InvalidState);
+  ASSERT(D.Explain(err) = "call 4, in x: a key belongs only in a map")
+END Changes;
+
+PROCEDURE main(): INTEGER;
+BEGIN Paths; Changes
+RETURN 0
+END main;
+END Main.

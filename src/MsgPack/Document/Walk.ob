@@ -1,0 +1,254 @@
+MODULE MsgPack.Document;
+(* Walking through a Value, and the path of a value. *)
+IMPORT C := MsgPack, I := MsgPack.Internal, Strings := Text, Unsigned := Text.Unsigned, U := Bits.U64;
+
+(* ---- Walking ---- *)
+
+PROCEDURE KindAt(v: Value; node: INTEGER): INTEGER;
+VAR item: I.Item; contents, kind: INTEGER;
+BEGIN Load(v, node, item, contents); kind := item.kind; IF (kind = I.Unsigned) OR (kind = I.Negative) THEN kind := Integer END
+RETURN kind
+END KindAt;
+
+PROCEDURE GoTo(VAR v: Value; node: INTEGER);
+BEGIN v.node := node; v.kind := KindAt(v, node)
+END GoTo;
+
+(* How many pairs a map has, or how many items an array. *)
+PROCEDURE Pairs(v: Value; node: INTEGER): INTEGER;
+VAR item: I.Item; contents: INTEGER;
+BEGIN Load(v, node, item, contents)
+RETURN item.arg
+END Pairs;
+
+(* The array or map around a node, and which of its parts the node is: a key is an even part of a map. FALSE for the whole document. *)
+PROCEDURE Around(v: Value; node: INTEGER; VAR holder, part: INTEGER; VAR map: BOOLEAN): BOOLEAN;
+VAR item: I.Item; contents: INTEGER;
+BEGIN
+  IF node > 0 THEN
+    holder := Field(v, node, ParentAt); Load(v, holder, item, contents); map := item.kind = Map;
+    part := Parts(item) - 1 - (node - Field(v, holder, LastAt))
+  END
+RETURN node > 0
+END Around;
+
+(** What a value is: Map, Array, String and so on. None for a Value that nothing was read into. *)
+PROCEDURE Kind*(v: Value): INTEGER;
+RETURN v.kind
+END Kind;
+
+(** A kind in words, with its article, for a message: "a map". *)
+PROCEDURE KindName*(kind: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE kind OF
+    Map: s := "a map"
+  | Array: s := "an array"
+  | String: s := "a text"
+  | Integer: s := "an integer"
+  | Float: s := "a float"
+  | Boolean: s := "a boolean"
+  | Null: s := "a null"
+  | ByteString: s := "a byte string"
+  | Extension: s := "an extension"
+  | Timestamp: s := "a timestamp"
+  ELSE s := "nothing"
+  END
+RETURN s
+END KindName;
+
+(** How many values an array or a map has. 0 for every other kind. *)
+PROCEDURE Count*(v: Value): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; IF (v.kind = Map) OR (v.kind = Array) THEN n := Pairs(v, v.node) END
+RETURN n
+END Count;
+
+(** Take the value at `index` in an array or a map, in the order of the input, and add 1 to `index`. Start with 0, and call it in a WHILE.
+    FALSE when there is no such value; then `index` and `item` are unchanged. `Key` or `KeyValue` gives the key of `item`. *)
+PROCEDURE Next*(v: Value; VAR index: INTEGER; VAR item: Value): BOOLEAN;
+VAR found: BOOLEAN; count, node: INTEGER;
+BEGIN
+  count := Count(v); found := (index >= 0) & (index < count);
+  IF found THEN
+    IF v.kind = Map THEN node := PartOf(v, v.node, 2 * count, 2 * index + 1) ELSE node := PartOf(v, v.node, count, index) END;
+    INC(index); item := v; GoTo(item, node)
+  END
+RETURN found
+END Next;
+
+(** The key of a value in a map, of whatever kind the key is. The key is a document of its own: Path(key) is empty.
+    FALSE if `v` is not directly in a map; then `key` is unchanged. *)
+PROCEDURE KeyValue*(v: Value; VAR key: Value): BOOLEAN;
+VAR found, map: BOOLEAN; holder, part: INTEGER;
+BEGIN
+  found := FALSE; IF v.kind # None THEN IF Around(v, v.node, holder, part, map) THEN found := map & ODD(part) END END;
+  IF found THEN key := v; GoTo(key, v.node + 1) END            (* the nodes of a map are listed backwards *)
+RETURN found
+END KeyValue;
+
+(* The contents of a text. FALSE if they are not UTF-8. *)
+PROCEDURE TextAt(v: Value; node: INTEGER; VAR s: STRING): BOOLEAN;
+VAR item: I.Item; contents, at: INTEGER; ok: BOOLEAN;
+BEGIN
+  Load(v, node, item, contents); ok := IsText(v.data, contents, item.arg, FALSE, at); IF ok THEN s := Decoded(v.data, contents, item.arg) END
+RETURN ok
+END TextAt;
+
+(** The key of `v` in its map, if that is a text. Empty for a key of another kind, for the empty text, for a text that is not UTF-8, and for a
+    value that is not in a map. KeyValue tells them apart. *)
+PROCEDURE Key*(v: Value): STRING;
+VAR s, none: STRING; key: Value;
+BEGIN IF KeyValue(v, key) & (key.kind = String) THEN IF ~TextAt(key, key.node, s) THEN s := none END END
+RETURN s
+END Key;
+
+(** Where `v` begins in the input, or in a map its key, in bytes from 0. -1 for None. *)
+PROCEDURE Offset*(v: Value): INTEGER;
+VAR start: INTEGER; w: Value;
+BEGIN start := -1; IF v.kind # None THEN IF ~KeyValue(v, w) THEN w := v END; start := Field(w, w.node, StartAt) END
+RETURN start
+END Offset;
+
+(* ---- Writing a path ---- *)
+
+(* Characters that could break or disguise a line of a log. *)
+PROCEDURE IsUnsafe(c: INTEGER): BOOLEAN;
+RETURN (c < 32) OR (c >= 127) & (c < 160) OR (c = 61CH) OR (c >= 200EH) & (c <= 200FH) OR (c >= 2028H) & (c <= 202EH) OR
+       (c >= 2066H) & (c <= 2069H) OR (c = 0FEFFH)
+END IsUnsafe;
+
+PROCEDURE IsDigit(c: INTEGER): BOOLEAN;
+RETURN (c >= ORD("0")) & (c <= ORD("9"))
+END IsDigit;
+
+PROCEDURE IsBare(c: INTEGER): BOOLEAN;
+RETURN (c >= ORD("a")) & (c <= ORD("z")) OR (c >= ORD("A")) & (c <= ORD("Z")) OR IsDigit(c) OR (c = ORD("-")) OR (c = ORD("_"))
+END IsBare;
+
+(* In double quotes, with the escapes of JSON.
+   STOPGAP: this and Quote are a copy of what JSON.Document has. See TODO.md. *)
+PROCEDURE Quoted(key: STRING): STRING;
+VAR s, digits, part: STRING; i, c, from: INTEGER;
+BEGIN
+  s := "\""; from := 0;                          (* the characters from there are not in s yet *)
+  FOR i := 0 TO LEN(key) - 1 DO
+    c := ORD(key[i]);
+    IF (c = ORD("\"")) OR (c = ORD("\\")) OR IsUnsafe(c) THEN
+      ASSERT(Strings.Substr(key, from, i - from, part)); from := i + 1;
+      IF IsUnsafe(c) THEN
+        digits := "000" + Strings.FromIntBase(c, 16); ASSERT(Strings.Substr(digits, LEN(digits) - 4, 4, digits));
+        part := part + ("\\u" + digits)
+      ELSE part := part + ("\\" + STR(key[i])) END;
+      s := TakeText(s) + part
+    END
+  END;
+  ASSERT(Strings.Substr(key, from, LEN(key) - from, part)); s := TakeText(s) + (part + "\"")
+RETURN s
+END Quoted;
+
+(** A text key as a path has it: in quotes unless it has only letters, digits, - and _. Use it to build a path from a key that you do not
+    know: Quote(user) + ".age". *)
+PROCEDURE Quote*(key: STRING): STRING;
+VAR s: STRING; i: INTEGER; bare: BOOLEAN;
+BEGIN
+  bare := LEN(key) > 0; i := 0;
+  WHILE bare & (i < LEN(key)) DO bare := IsBare(ORD(key[i])); INC(i) END;
+  IF bare THEN s := key ELSE s := Quoted(key) END
+RETURN s
+END Quote;
+
+(** An integer key as a path has it: Label(3) is {3}. *)
+PROCEDURE Label*(number: INTEGER): STRING;
+RETURN "{" + Strings.FromInt(number) + "}"
+END Label;
+
+PROCEDURE UnsignedText(n: INTEGER): STRING;
+VAR block: ARRAY 24 OF BYTE; count: INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN count := Unsigned.FormatBytes(block, U.FromWord(n), 10)
+RETURN Decoded(Frozen(block, count), 0, count)
+END UnsignedText;
+
+PROCEDURE HexText(data: BYTES): STRING;
+VAR s: STRING; block: ARRAY 512 OF BYTE; i, used: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+
+  PROCEDURE Put(digit: INTEGER);
+  BEGIN IF digit > 9 THEN INC(digit, 39) END; block[used] := digit + 48; INC(used)   (* LIMITS.md#fixed-by-the-standard *)
+  END Put;
+
+BEGIN
+  used := 0;
+  FOR i := 0 TO LEN(data) - 1 DO
+    Put(data[i] DIV 16); Put(data[i] MOD 16);
+    IF (used = LEN(block)) OR (i = LEN(data) - 1) THEN s := TakeText(s) + Decoded(Frozen(block, used), 0, used); used := 0 END
+  END
+RETURN s
+END HexText;
+
+PROCEDURE SourceOf(v: Value; node: INTEGER): BYTES;
+VAR start: INTEGER;
+BEGIN start := Field(v, node, StartAt)
+RETURN Slice(v.data, start, EndOf(v, node) - start)
+END SourceOf;
+
+(* Limits that data cannot reach, also if each array and map says that it has one item or pair more than it has. *)
+PROCEDURE NoLimits(data: BYTES; VAR limits: Limits);
+BEGIN limits.bytes := 3 * LEN(data) + 1; limits.depth := LEN(data) + 1; limits.entries := 3 * LEN(data) + 1; limits.rawText := TRUE
+END NoLimits;
+
+(* The value in the shortest form. asKey: in the form that all equal keys share. *)
+PROCEDURE Shortest(v: Value; asKey: BOOLEAN): BYTES;
+VAR b: Buffer; none: Table;
+BEGIN EmitValue(b, v, none, v.node, asKey, NoEnd); Flush(b)
+RETURN Take(b.done)
+END Shortest;
+
+(* What stands in a path for the key source[start .. stop), which is one whole value. *)
+PROCEDURE KeyStep(source: BYTES; start, stop: INTEGER; first: BOOLEAN): STRING;
+VAR s: STRING; item: I.Item; contents, at: INTEGER; known: BOOLEAN; job: Job; key: Value;
+BEGIN
+  ASSERT(HeadAt(source, start, item, contents, known) & known);
+  IF (item.kind = String) & IsText(source, contents, stop - contents, FALSE, at) THEN
+    s := Quote(Decoded(source, contents, stop - contents)); IF ~first THEN s := "." + s END
+  ELSIF (item.kind = I.Unsigned) & (item.arg >= 0) THEN s := Label(item.arg)
+  ELSIF (item.kind = I.Negative) & (item.arg >= 0) THEN s := Label(-1 - item.arg)
+  ELSIF item.kind = I.Unsigned THEN s := "{" + UnsignedText(item.arg) + "}"
+  ELSE
+    job.source := Slice(source, start, stop - start); job.loose := TRUE; NoLimits(job.source, job.limits); Run(job, key);
+    s := "{=" + HexText(Shortest(key, FALSE)) + "}"
+  END
+RETURN s
+END KeyStep;
+
+PROCEDURE IndexStep(index: INTEGER): STRING;
+RETURN "[" + Strings.FromInt(index) + "]"
+END IndexStep;
+
+(** Where `v` is in its document, such as users[0].name. `Get` finds `v` again by it. Empty for the document itself. *)
+PROCEDURE Path*(v: Value): STRING;
+VAR s, one: STRING; steps: Stack; node, holder, part: INTEGER; map, going: BOOLEAN;
+BEGIN
+  IF v.kind # None THEN
+    node := v.node; going := TRUE;
+    WHILE going DO                                   (* until the document, or a key, which is a document of its own *)
+      going := Around(v, node, holder, part, map); IF going THEN going := ~map OR ODD(part) END;
+      IF going THEN Push(steps, node); node := holder END
+    END;
+    WHILE steps.top # NIL DO
+      node := Pop(steps); ASSERT(Around(v, node, holder, part, map));
+      IF map THEN one := KeyStep(v.data, Field(v, node + 1, StartAt), Field(v, node, StartAt), LEN(s) = 0) ELSE one := IndexStep(part) END;
+      s := TakeText(s) + one
+    END
+  END
+RETURN s
+END Path;
+
+(* The path of an array or map. If it is in a key, that of the outermost map with such a key. *)
+PROCEDURE MapPath(v: Value): STRING;
+VAR w: Value; node, holder, part: INTEGER; map: BOOLEAN;
+BEGIN
+  w := v; node := v.node;
+  WHILE Around(v, node, holder, part, map) DO IF map & ~ODD(part) THEN w.node := holder END; node := holder END
+RETURN Path(w)
+END MapPath;
+END MsgPack.Document.

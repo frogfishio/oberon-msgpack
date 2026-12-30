@@ -1,0 +1,39 @@
+MODULE Main;
+(* Messages one after the other, in pieces that end anywhere. *)
+IMPORT D := MsgPack.Document, C := IO.Console, Text;
+
+PROCEDURE Say(s: STRING);
+VAR ignored: INTEGER;
+BEGIN ignored := C.PrintLine(s)
+END Say;
+
+(* Handle every message of data that is whole, from the place at on. FALSE if the data is damaged or a message is too large. *)
+PROCEDURE Handle(data: BYTES; VAR at: INTEGER): BOOLEAN;
+VAR doc: D.Value; err: D.Error; status: INTEGER;
+BEGIN
+  status := D.Ok;
+  WHILE (status = D.Ok) & (at < LEN(data)) DO
+    status := D.ParseNext(data, at, doc, err);
+    IF status = D.Ok THEN Say("message " + Text.FromInt(D.IntOr(doc, "id", 0))) END
+  END;
+  IF (status # D.Ok) & ~err.cut THEN Say(D.Explain(err)) END
+RETURN (status = D.Ok) OR err.cut                    (* cut: wait for more *)
+END Handle;
+
+PROCEDURE main(): INTEGER;
+VAR b: D.Builder; sent, message, data, none: BYTES; err: D.Error; at, i: INTEGER; piece: ARRAY 1 OF BYTE; good: BOOLEAN;
+BEGIN
+  FOR i := 1 TO 3 DO
+    D.BeginMap(b); D.PutInt(b, "id", i); D.PutText(b, "text", "hello"); D.EndMap(b);
+    ASSERT(D.Finish(b, message, err) = D.Ok); sent := sent + message
+  END;
+
+  at := 0; good := TRUE; i := 0;
+  WHILE good & (i < LEN(sent)) DO                    (* one byte at a time, as if they came from a network *)
+    piece[0] := sent[i]; INC(i); data := data + BYTES(piece);
+    good := Handle(data, at);
+    IF at = LEN(data) THEN data := none; at := 0 END (* forget what was handled *)
+  END;
+  IF good & (at < LEN(data)) THEN Say("the last message is cut"); good := FALSE END
+RETURN ORD(~good) END main;
+END Main.

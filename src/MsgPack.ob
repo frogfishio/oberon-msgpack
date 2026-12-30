@@ -1,0 +1,151 @@
+(** MessagePack, event by event: read from pieces of input as they come, and write into an array. Nothing needs a heap.
+    For a whole message that is in memory take MsgPack.Document. It is easier.
+
+    To read, call `Reset`, then `Next` until it gives something else than Ready. To write, call `WriteInt`, `WriteMap` and so on one after
+    the other. A writer appends at `used`, always the shortest form, and a failure leaves the array and `used` as they were. The array with
+    the bytes to write must be another one than the array that is written to. *)
+MODULE MsgPack;
+(* The names of this module and those of module CBOR are the same as far as the formats are, with the same numbers. The rest is in
+   MsgPack/Reader.ob, MsgPack/Values.ob and MsgPack/Writer.ob. *)
+IMPORT I := MsgPack.Internal, Bytes;
+
+CONST
+  (* Statuses. Ok and Ready are the same success value. MsgPack.Document has those that it shares under the same name and number. *)
+  (** Success. `Ready` is the same number: an event was read. *)
+  Ok* = 0; Ready* = 0;
+  (** The input ended after a complete message, or with Sequence after any number of them. *)
+  End* = 20;
+  (** The input ends inside a message, and more can come. All of it was taken, so you need not keep it: call again with the bytes that
+      follow. *)
+  NeedMore* = 21;
+  (** The input ends inside a message, and you said that no more will come. *)
+  Truncated* = 22;
+  (** This is not MessagePack: the byte C1, or a timestamp of a length that does not exist or with a second of nanoseconds or more. *)
+  Malformed* = 23;
+  (** The contents of a text, a byte string or an extension, or the whole message, is over its limit. It comes as soon as the message cannot fit
+      in `root` any more, with one byte for each item that was announced. *)
+  TooLarge* = 8;
+  (** More arrays and maps are inside each other than the limit `depth`. *)
+  TooDeep* = 25;
+  (** More values than the limit `items`, or an array or map that announces more. *)
+  TooMany* = 26;
+  (** A text is not valid UTF-8. *)
+  InvalidUTF8* = 6;
+  (** Bytes follow the message. For many messages, one after the other, set `Sequence`. *)
+  Trailing* = 29;
+  (** The array is too small for what a writer should append. Nothing was written. *)
+  NoSpace* = 10;
+  (** The format has no room for this number: a length or count below 0 or over 4294967295, an extension type outside -128 to 127, or
+      nanoseconds outside 0 to 999999999. *)
+  InvalidValue* = 16;
+  (** `used` or a Range is outside the array. Nothing changed. *)
+  InvalidRange* = 9;
+  (** The reader was not reset, or it failed before. *)
+  InvalidState* = 15;
+
+  (** The kinds of an Event. Those that MsgPack.Document has too have the same number there. *)
+  Unsigned* = I.Unsigned; Negative* = I.Negative; ByteString* = I.ByteString; String* = I.String; Array* = I.Array; Map* = I.Map;
+  Boolean* = I.Boolean; Null* = I.Null; Float* = I.Float;
+  (** An extension that is no timestamp. `type` in the Event is the type that the sender gave it. *)
+  Extension* = I.Extension;
+  (** A moment, the extension type -1 of the specification. *)
+  Timestamp* = I.Timestamp;
+
+  (** For `policy`: accept many messages, one after the other. *)
+  Sequence* = 6;
+  (** For `policy`: do not check that texts are UTF-8. Then you must. Senders from before 2013 write bytes as texts. *)
+  RawText* = 7;
+
+  (** The largest `depth` of a Limits: a Reader has room for so many open arrays and maps. MsgPack.Document has no such maximum. *)
+  MaxDepth* = 256;   (* LIMITS.md#depth-inside-a-reader *)
+
+  (* Reader states. *)
+  Idle = 0; Running = 1; Failed = 2;
+
+TYPE
+  (** What a reader accepts. Start from `Defaults`: in a new Limits all numbers are 0, and those are refused.
+      `depth`: arrays and maps inside each other, up to MaxDepth.
+      `items`: values in one message, counting arrays, maps, keys and the message itself.
+      `payload`: bytes in one text, byte string or extension.
+      `root`: bytes of one whole message.
+      `policy`: Sequence, RawText, both or none. *)
+  Limits* = RECORD
+    depth*, items*, payload*, root*: INTEGER;
+    policy*: SET
+  END;
+
+  (** One step of the input: a number, the contents of a text or a piece of them, or the beginning of an array or map. The end of an array
+      or map has no event of its own: see `closed`.
+      `kind`: Unsigned, Array and so on.
+      `arg`: the number that belongs to it: the value, n for a negative -1 - n, 1 for true, how many bytes the contents of a text, a byte
+      string or an extension have in all, how many items an array or how many pairs a map has, or the 64 bits of a float. `AsInt`,
+      `AsReal`, `AsBool` and `Length` give it as a value.
+      `type`: of an Extension, -128 to 127.
+      `seconds`, `nanos`: of a Timestamp: seconds since 1970, which can be below 0, and the 0 to 999999999 nanoseconds after them.
+      `depth`: how many arrays and maps are open around it, 0 for a whole message.
+      `offset`: where the item begins, in bytes from the start of the stream.
+      `key`: it is a key of a map, and not a value.
+
+      A text, a byte string and an extension come in as many events as the input has pieces of them, all of the same kind.
+      `payload`: where the bytes of this event are in the array that you gave to Next. They are right until you overwrite them.
+      `before`: how many bytes earlier events gave.
+      `last`: no more follows. For every other kind it is TRUE. A text is known to be UTF-8 only with its last event.
+
+      `closed`: how many arrays and maps are complete with this event.
+      `complete`: the whole message is complete. *)
+  Event* = RECORD
+    kind*: INTEGER;
+    arg*: UINT64;
+    type*, seconds*, nanos*: INTEGER;
+    depth*, offset*: INTEGER;
+    key*: BOOLEAN;
+    payload*: Bytes.Range;
+    before*: INTEGER;
+    last*: BOOLEAN;
+    closed*: INTEGER;
+    complete*: BOOLEAN
+  END;
+
+  (** Where a reader is in a stream. It is not ready until a `Reset`. It keeps no reference to your arrays. *)
+  Reader* = RECORD
+    limits: Limits;
+    state, errorAt: INTEGER;
+    consumed: INTEGER;            (* bytes taken, over all messages *)
+    start, items: INTEGER;        (* of the current message *)
+    waiting: INTEGER;             (* items that were announced and have not begun *)
+    busy, done: BOOLEAN;          (* a message has begun and is not complete; one is complete *)
+    head: I.Head; used: INTEGER;
+    inside: BOOLEAN;              (* the contents that event describes are still coming *)
+    event: Event;
+    text: I.TextState;
+    depth: INTEGER;
+    frames: ARRAY MaxDepth OF INTEGER   (* 2 * the items still to come, and 1 more for a map. A key and its value are two items *)
+  END;
+
+(** Limits for input from strangers: 32 deep, 65,536 values, 64 KiB for a text and 1 MiB for a message. Only one message, and texts must be
+    UTF-8. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.depth := 32; limits.items := 65536; limits.payload := 65536; limits.root := 1048576; limits.policy := {}   (* LIMITS.md#defaults-of-a-reader *)
+END Defaults;
+
+(** Begin a new stream. FALSE if `depth`, `items` or `root` is below 1, `payload` is below 0, `depth` is over MaxDepth, or the policy has
+    something that does not exist. The reader cannot be used then. *)
+PROCEDURE Reset*(VAR r: Reader; limits: Limits): BOOLEAN;
+VAR fresh: Reader; ok: BOOLEAN;
+BEGIN
+  ok := (limits.depth >= 1) & (limits.depth <= MaxDepth) & (limits.items >= 1) & (limits.root >= 1) & (limits.payload >= 0)
+    & (limits.policy - {Sequence, RawText} = {});
+  fresh.errorAt := -1; IF ok THEN fresh.limits := limits; fresh.state := Running END; r := fresh
+RETURN ok
+END Reset;
+
+(** Where the reader failed, in bytes from the start of the stream, or -1. *)
+PROCEDURE ErrorAt*(r: Reader): INTEGER;
+BEGIN RETURN r.errorAt
+END ErrorAt;
+
+(** How many bytes of the stream were taken. *)
+PROCEDURE Offset*(r: Reader): INTEGER;
+BEGIN RETURN r.consumed
+END Offset;
+END MsgPack.
