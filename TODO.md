@@ -26,3 +26,11 @@ IF code = M.Ready THEN Handle(event, input) END
 
 - [ ] Round-trip `82 A1 61 92 01 FF A1 62 C4 01 00` as a two-entry map containing [1, −1] and one binary zero. Split before every byte and compare exact cursor state on retry. Test 127/128, −32/−33, empty strings versus bin, reserved C1 and uint64 maximum.
 - [ ] Run independent encodings with both compiler builds and heap disabled. Defer schema binding, timestamp conversion, unbounded storage and application extension registries.
+
+## 075 · msgpack · binary interchange client
+
+Interoperate with a second implementation.
+
+Compare the existing map fixture against an independent MessagePack implementation in both directions. Require binary zero to remain binary and negative one to remain signed. Split at each header boundary and truncate the last byte. Catch a decoder that reports completion before the binary payload. Retain exact wire expectations only for the selected encoding profile.
+
+**Oberon Patterns.** Assess trial cursor with this consumer. Use caller-selected limits for growth and separate portable fixture checks from provider and platform checks.
